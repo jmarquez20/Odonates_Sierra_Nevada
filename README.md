@@ -65,9 +65,13 @@ Running the Analyses
 3.	Open RStudio and set the working directory to the root folder of the repository (or open the .Rproj file).
 4.	Execute scripts/main_analysis_pipeline.R sequentially to reproduce the statistical outputs, summary tables, and figures.
 5. Where to Get Help
+   
 •	Issues & Bug Reports: If you encounter any problems running the scripts or have questions about data formatting, please open an issue in the GitHub Issues tab.
+
 •	Scientific & Methodological Inquiries: For questions regarding field sampling protocols, taxonomic identification, or ecological interpretation, please contact the corresponding author directly via email.
+
 •	Raw Survey Database: The complete visit-by-visit raw survey dataset is available from the authors upon reasonable request.
+
 
 4. Maintainers and Contributors
 
