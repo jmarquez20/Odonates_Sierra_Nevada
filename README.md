@@ -1,5 +1,3 @@
-Contrasting Metacommunity Assembly, Functional Redundancy, and Cross-Habitat Stepping-Stone Connectivity of Odonate Assemblages Across a Mediterranean Mountain Massif
-
 This repository contains the custom R scripts and processed community, environmental, functional trait, and spatial datasets required to reproduce the analyses and figures presented in the manuscript:
 
 Márquez, F. J., Romero Martín, Á., & López Montoya, A. J. Contrasting Metacommunity Assembly, Functional Redundancy, and Cross-Habitat Stepping-Stone Connectivity of Odonate Assemblages Across a Mediterranean Mountain Massif. Submitted to Diversity (Special Issue: Aquatic Biodiversity and Habitat Restoration—Second Edition).
