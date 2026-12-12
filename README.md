@@ -2,7 +2,7 @@ This repository contains the custom R scripts and processed community, environme
 
 Márquez, F. J., Romero Martín, Á., & López Montoya, A. J. Contrasting Metacommunity Assembly, Functional Redundancy, and Cross-Habitat Stepping-Stone Connectivity of Odonate Assemblages Across a Mediterranean Mountain Massif. Submitted to Diversity (Special Issue: Aquatic Biodiversity and Habitat Restoration—Second Edition).
 
-1. What the Project Does
+**1. What the Project Does**
 
 This project implements a multi-dimensional ecological and statistical workflow to dissect how taxonomic, functional, and spatial metacommunity dynamics interact across running (lotic) and standing (lentic) freshwaters in the Sierra Nevada National and Natural Park (southeastern Iberian Peninsula; 240–3,060 m a.s.l.).
 
@@ -21,7 +21,7 @@ Using a dataset of 13,599 odonate larvae across 30 species sampled at 205 positi
 •	Zero-Inclusive, Detection & Fourth-Corner Models (glmmTMB, unmarked): Hurdle models across all 244 surveyed stations, thermal offset linear mixed models, stacked multi-species occupancy-detection models, trait-environment fourth-corner GLMMs, and temporal turnover partitioning.
 
 
-2. Why This Project Is Useful
+**2. Why This Project Is Useful**
 •	Reproducibility & Transparency: Provides an end-to-end, fully reproducible analytical template for freshwater community ecologists working across steep elevational and hydrological gradients.
 
 •	Multi-Faceted Biodiversity Integration: Bridges taxonomic, functional, probabilistic dark diversity, and spatial graph-theory approaches within a single R workflow—moving beyond simple species richness to evaluate ecosystem resilience and ecological insurance.
@@ -29,7 +29,7 @@ Using a dataset of 13,599 odonate larvae across 30 species sampled at 205 positi
 •	Evidence-Based Conservation & Restoration: Quantifies the complementary roles of perennial mountain streams (Class I), natural alpine ponds/borreguiles (Class II), and artificial agricultural reservoirs/balsas (Class III), offering concrete metrics to guide wetland conservation and ecological retrofitting in aridifying Mediterranean mountains.
 
 
-4. Getting Started
+**3. Getting Started**
 Prerequisites
 Ensure you have R ($\ge 4.4.0$) (tested on R v. 4.6.0) and RStudio installed. Install the required CRAN packages by running:
 install.packages(c( "dplyr", "tidyr", "ggplot2", "vegan", "iNEXT", "betapart", "adespatial", "zetadiv", "gllvm", "DarkDiv", "mFD", "igraph", "glmmTMB", "unmarked", "DHARMa", "spdep"))
@@ -73,7 +73,7 @@ Running the Analyses
 •	Raw Survey Database: The complete visit-by-visit raw survey dataset is available from the authors upon reasonable request.
 
 
-4. Maintainers and Contributors
+**4. Maintainers and Contributors**
 
 •	Prof. Dr. Francisco J. Márquez (Maintainer & Corresponding Author) — Conceptualization, software development, formal statistical/ecological analysis, and manuscript writing. 
 Departamento de Biología Animal, Biología Vegetal y Ecología, Universidad de Jaén (Spain).
@@ -88,7 +88,7 @@ Department of Statistics and Operational Research, University of Granada (Spain)
 ORCID: 0000-0002-0453-7978
 
 
-Acknowledgments & Permits
+**Acknowledgments & Permits**
 
 Field surveys were conducted with the authorization and logistical support of the management staff of the Sierra Nevada National and Natural Park (Consejería de Sostenibilidad y Medio Ambiente, Junta de Andalucía)
 
