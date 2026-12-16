@@ -6,7 +6,7 @@ Márquez, F. J., Romero Martín, Á., & López Montoya, A. J. Contrasting Metaco
 
 This project implements a multi-dimensional ecological and statistical workflow to dissect how taxonomic, functional, and spatial metacommunity dynamics interact across running (lotic) and standing (lentic) freshwaters in the Sierra Nevada National and Natural Park (southeastern Iberian Peninsula; 240–3,060 m a.s.l.).
 
-Using a dataset of 13,599 odonate larvae across 30 species sampled at 205 positive stations (out of 244 surveyed localities across five hydrological catchments: Genil, Guadalfeo, Fardes, Adra, and Andarax), the R pipeline executes:
+Using a dataset of 13,598 odonate larvae across 29 species sampled at 205 positive stations (out of 244 surveyed localities across five hydrological catchments: Genil, Guadalfeo, Fardes, Adra, and Andarax), the R pipeline executes:
 
 •	Coverage-Standardized Diversity (iNEXT, vegan): Alpha and regional (γ Hill numbers (0D, 1D, 2D) and incidence-based completeness (Chao2).
 
