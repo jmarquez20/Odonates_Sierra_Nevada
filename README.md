@@ -1,6 +1,6 @@
 This repository contains the custom R scripts and processed community, environmental, functional trait, and spatial datasets required to reproduce the analyses and figures presented in the manuscript:
 
-Márquez, F. J., Romero Martín, Á., & López Montoya, A. J. Contrasting Metacommunity Assembly, Functional Redundancy, and Cross-Habitat Stepping-Stone Connectivity of Odonate Assemblages Across a Mediterranean Mountain Massif. Submitted to Diversity (Special Issue: Aquatic Biodiversity and Habitat Restoration—Second Edition).
+Márquez, F. J., Romero Martín, Á., & López Montoya, A. J. Standing Waters Buffer the Elevational Decline of Larval Odonate Diversity Across a Mediterranean Mountain Massif. Submitted to Diversity (Special Issue: Aquatic Biodiversity and Habitat Restoration—Second Edition).
 
 **1. What the Project Does**
 
@@ -41,13 +41,13 @@ Odonates_Sierra_Nevada/
 
 ├── data/
 
-│   ├── community_matrix.csv      # Station-level pooled larval abundances (205 stations × 30 species)
+│   ├── community_matrix.csv      # Station-level pooled larval abundances (205 stations × 29 species)
 
 │   ├── survey_visits_244.csv     # Visit-level records across all 244 surveyed Class I–III stations
 
 │   ├── env_descriptors.csv       # Topographic, physicochemical, and habitat quality variables
 
-│   └── species_traits.csv        # Functional life-history and ecological trait matrix (30 species)
+│   └── species_traits.csv        # Functional life-history and ecological trait matrix (29 species)
 
 ├── scripts/
 
