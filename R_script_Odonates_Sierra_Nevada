@@ -1,0 +1,1320 @@
+# ==============================================================================
+# ODONATOS DE SIERRA NEVADA — REVISIÓN R1 (Diversity, diversity-4818550)
+# ------------------------------------------------------------------------------
+# Ejecutar 00_RUN_ALL.R desde esta carpeta. Scripts:
+#   S00-S02  configuración, datos (base de 29 especies) y funciones propias
+#   S03      altitud con ceros y esfuerzo: modelo hurdle, riqueza por visita, temperatura (H1)
+#   S04      detección imperfecta: modelo de ocupación multiespecie apilado (H1)
+#   S05      modelos nulos: zeta exacta, completitud frente a S, Raup-Crick, NODF y C-score
+#   S06      especialización de hábitat: CLAM e IndVal (H3)
+#   S07      rasgos x ambiente (GLMM) y co-ocurrencia residual con esfuerzo
+#   S08      partición de la variación y sensibilidad de la centralidad
+#   S09      dimensión temporal
+#   S10      completitud del inventario por incidencia y complementariedad
+#   S13      análisis pedidos por el revisor: tablas combinadas, NMDS (estrés y Shepard), SES de la diversidad
+#            funcional (q = 0, 1, 2), cuarta esquina con el Modelo 6, forma funcional, iNEXT
+#   S14      comprobaciones adicionales
+#   S15      índices funcionales multidimensionales (FRic, FEve, FDis) sin el paquete mFD
+#   S16      figuras del manuscrito revisado y del material suplementario
+#   S17      exportación de todas las tablas (Excel y CSV)
+# No depende de DarkDiv, mFD, zetadiv ni gllvm: la diversidad oscura hipergeométrica, los números de Hill
+# funcionales y la zeta exacta están programados en S02; el GLLVM del manuscrito no se reajusta aquí.
+# ==============================================================================
+
+# 0. CONFIGURACIÓN ---------------------------------------------------------------
+if (!exists("ruta_excel")) ruta_excel <- "Odonatos_SN_261228.xlsx"
+if (!file.exists(ruta_excel)) ruta_excel <- file.choose()
+if (!exists("dir_out")) dir_out <- "Revision_R1"
+if (!dir.exists(dir_out)) dir.create(dir_out)
+
+# FALSE = base del manuscrito enviado (205 estaciones, 29 especies, 13.598 larvas; E-151 como Clase I).
+# TRUE  = cada estación con su clase, posición y altitud modales: E-151 pasa a Clase IV y sale de los
+#         análisis (204 estaciones, 13.533 larvas). Es la base del informe de revisión.
+# En ambos casos se corrige el pH = 731 de E-99 (7,31).
+if (!exists("CORREGIR_DATOS")) CORREGIR_DATOS <- FALSE
+
+paquetes <- c("readxl", "dplyr", "tidyr", "stringr", "tibble", "ggplot2", "patchwork", "writexl",
+              "vegan", "betapart", "adespatial", "FD", "permute", "glmmTMB", "DHARMa", "unmarked",
+              "indicspecies", "iNEXT", "igraph", "sf", "ade4", "ape", "geometry", "ggrepel")
+instalar <- paquetes[!paquetes %in% installed.packages()[, "Package"]]
+if (length(instalar) > 0) install.packages(instalar)
+suppressPackageStartupMessages(invisible(lapply(paquetes, library, character.only = TRUE)))
+options(dplyr.summarise.inform = FALSE)
+
+##  PArt 1 ----
+# ==============================================================================
+# 1. DATOS: LECTURA, DEPURACIÓN Y OBJETOS BASE ---------------------------------
+# ==============================================================================
+# Objetos que deja esta sección:
+#   visitas   : 995 visitas (todas, con y sin larvas), con correcciones documentadas
+#   est_all   : 257 estaciones (todas las clases, con y sin larvas) + esfuerzo
+#   est       : 205 estaciones positivas de Clases I-III (= base del manuscrito)
+#   Y, Ypa    : matrices estación x especie (abundancia y presencia) de 'est'
+#   rasgos    : tabla de rasgos (30 especies)
+# ------------------------------------------------------------------------------
+
+message("[1] Leyendo y depurando datos...")
+
+especies <- c("Calvir","Calhae","Calxan","Symfus","Chavir","Lesbar","Pyrnym","Coemer","Iscgra",
+              "Enacya","Aescya","Aesmix","Boyire","Anaimp","Onyunc","Corbol","Libdep","Ortcan","Ortchy",
+              "Ortbru","Ortcoe","Symfon","Symsin","Symstr","Symmer","Croery","Triann","Trikir","Zygtor")
+cuencas  <- c("Andarax","Adra","Guadalfeo","Genil","Fardes")
+vars_fq  <- c("T_wat","T_air","O2","pH","EC","TSD","RSU","ARU","Amb_q")
+
+a_num <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+crudo <- as.data.frame(readxl::read_excel(ruta_excel))
+names(crudo) <- stringr::str_trim(names(crudo))
+stopifnot(all(c(especies, "S_station", "R_basin", "Habitat", "Larvae", "Date", "X", "Y", "Altitude") %in% names(crudo)))
+
+visitas <- crudo %>%
+  mutate(
+    S_station = str_trim(as.character(S_station)),
+    R_basin   = factor(str_to_title(str_trim(str_remove(as.character(R_basin), regex("^r[ií]o\\s+", ignore_case = TRUE)))),
+                       levels = cuencas),
+    Habitat   = as.integer(a_num(Habitat)),
+    Larvae    = as.integer(a_num(Larvae)),
+    Date      = as.Date(Date),
+    Year      = as.integer(format(Date, "%Y")),
+    doy       = as.integer(format(Date, "%j")),
+    Estacion_anio = factor(TEMPUS, levels = 1:3, labels = c("Primavera", "Verano", "Otono_Invierno")),
+    across(all_of(c("X", "Y", "Altitude", vars_fq)), a_num),
+    across(all_of(especies), ~ tidyr::replace_na(a_num(.x), 0))
+  )
+
+# Revisión R1: la base enviada a la revista excluye Coenagrion caerulescens (1 larva, E-221, 09/06/2013).
+# La visita que solo tenía esa larva pasa a contar como visita sin larvas.
+visitas$Larvae <- as.integer(rowSums(visitas[, especies]) > 0)
+
+# --- Registro de incidencias detectadas en la base (se exporta a Excel) --------
+incidencias <- list()
+i_ph <- which(visitas$pH > 14)
+if (length(i_ph)) {
+  incidencias$pH <- visitas[i_ph, c("S_station", "Place", "R_basin", "Habitat", "Date", "pH")] %>%
+    mutate(Problema = "pH imposible (error de tecleo)", Correccion = "pH/100")
+  visitas$pH[i_ph] <- visitas$pH[i_ph] / 100          # error de tecleo evidente: se corrige siempre
+}
+hab_var <- visitas %>% group_by(S_station) %>% filter(n_distinct(Habitat) > 1) %>% ungroup()
+if (nrow(hab_var)) incidencias$habitat <- hab_var %>%
+  select(S_station, Place, R_basin, Habitat, Date, Larvae) %>%
+  mutate(Problema = "Clase de hábitat distinta entre visitas", Correccion = "Revisar; aquí se usa la clase modal")
+xy_var <- visitas %>% group_by(S_station) %>% filter(n_distinct(X) > 1 | n_distinct(Y) > 1 | diff(range(Altitude)) > 5) %>% ungroup()
+if (nrow(xy_var)) incidencias$coord_altitud <- xy_var %>%
+  select(S_station, Place, R_basin, Date, X, Y, Altitude) %>%
+  mutate(Problema = "Coordenadas o altitud distintas entre visitas", Correccion = "Revisar; aquí se usa la moda")
+no_num <- crudo %>% mutate(fila = row_number()) %>%
+  filter(is.na(a_num(O2)) | is.na(a_num(TSD))) %>%
+  transmute(S_station = str_trim(S_station), Date = as.Date(Date), O2 = as.character(O2), TSD = as.character(TSD),
+            Problema = "Valor no numérico en O2/TSD", Correccion = "NA")
+if (nrow(no_num)) incidencias$no_numerico <- no_num
+
+moda <- function(x) { x <- x[!is.na(x)]; if (!length(x)) return(NA); ux <- unique(x); ux[which.max(tabulate(match(x, ux)))] }
+
+# Con CORREGIR_DATOS = TRUE cada estación queda con una única clase, posición y altitud (la modal).
+# Efecto práctico: E-151 pasa a Clase IV en todas sus visitas y sale de los análisis de Clases I-III.
+if (CORREGIR_DATOS) {
+  visitas <- visitas %>% group_by(S_station) %>%
+    mutate(Habitat = moda(Habitat), X = moda(X), Y = moda(Y), Altitude = moda(Altitude)) %>% ungroup() %>% as.data.frame()
+}
+
+# --- Coordenadas proyectadas (ETRS89 / UTM 30N). En el Excel X = latitud, Y = longitud
+xy_utm <- sf::st_coordinates(sf::st_transform(
+  sf::st_as_sf(data.frame(lon = visitas$Y, lat = visitas$X), coords = c("lon", "lat"), crs = 4326), 25830))
+visitas$UTM_X <- xy_utm[, 1]; visitas$UTM_Y <- xy_utm[, 2]
+
+# --- (a) Base del manuscrito: solo visitas positivas de Clases I-III ------------
+agrega <- function(d) d %>%
+  summarise(
+    N_muestreos = n(),
+    Place = first(na.omit(as.character(Place))),
+    Lat = mean(X), Lon = mean(Y), UTM_X = mean(UTM_X), UTM_Y = mean(UTM_Y),
+    Altitude = mean(Altitude, na.rm = TRUE),
+    across(all_of(vars_fq), ~ mean(.x, na.rm = TRUE)),
+    across(all_of(especies), ~ sum(.x, na.rm = TRUE)),
+    .groups = "drop")
+
+est <- visitas %>%
+  filter(Larvae == 1, Habitat %in% 1:3, !is.na(R_basin)) %>%
+  group_by(R_basin, S_station) %>%
+  mutate(Clase = first(Habitat)) %>%
+  group_by(R_basin, S_station, Clase) %>% agrega() %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)),
+         Sistema = factor(ifelse(Clase == 1, "Lotico", "Lentico"), levels = c("Lotico", "Lentico")),
+         Clase_f = factor(Clase, levels = 1:3, labels = c("I_Lotico", "II_Lentico_nat", "III_Lentico_art"))) %>%
+  as.data.frame()
+# esfuerzo total (visitas con y sin larvas) de cada estación analizada
+esf <- visitas %>% filter(Habitat %in% 1:3) %>% count(S_station, name = "N_visitas_tot")
+est <- left_join(est, esf, by = "S_station")
+rownames(est) <- est$S_station
+
+Y   <- as.matrix(est[, especies]); storage.mode(Y) <- "numeric"; rownames(Y) <- est$S_station
+Ypa <- (Y > 0) * 1
+est$S <- rowSums(Ypa); est$N_larvas <- rowSums(Y)
+est$H <- vegan::diversity(Y)
+
+# --- (b) Todas las estaciones (incluye las que nunca dieron larvas) --------------
+est_all <- visitas %>%
+  group_by(R_basin, S_station) %>%
+  summarise(
+    Clase = moda(Habitat), Place = first(na.omit(as.character(Place))),
+    N_visitas = n(), N_positivas = sum(Larvae == 1),
+    Lat = moda(X), Lon = moda(Y), UTM_X = moda(UTM_X), UTM_Y = moda(UTM_Y), Altitude = moda(Altitude),
+    across(all_of(vars_fq), ~ mean(.x, na.rm = TRUE)),
+    across(all_of(especies), ~ sum(.x, na.rm = TRUE)),
+    .groups = "drop") %>% as.data.frame()
+# Con la base del manuscrito, las estaciones analizadas conservan la clase que allí se les asigna (E-151 = Clase I)
+if (!CORREGIR_DATOS) { i_ms <- match(est_all$S_station, est$S_station); est_all$Clase[!is.na(i_ms)] <- est$Clase[i_ms[!is.na(i_ms)]] }
+est_all <- est_all %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.nan(.x), NA_real_, .x)),
+         S = rowSums(across(all_of(especies)) > 0), N_larvas = rowSums(across(all_of(especies))),
+         Ocupada = as.integer(S > 0),
+         Sistema = factor(case_when(Clase == 1 ~ "Lotico", Clase %in% 2:3 ~ "Lentico", TRUE ~ "Especial"),
+                          levels = c("Lotico", "Lentico", "Especial")),
+         Clase_f = factor(Clase, levels = 1:4, labels = c("I_Lotico", "II_Lentico_nat", "III_Lentico_art", "IV_Especial"))) %>%
+  as.data.frame()
+
+# --- Rasgos (los mismos del manuscrito, Tabla S1) --------------------------------
+rasgos <- tribble(
+  ~Especie, ~Suborden,   ~Familia,           ~Genero,          ~Gremio,     ~Voltinismo,    ~Termica,            ~Dispersion,
+  "Calvir", "Zygoptera", "Calopterygidae",   "Calopteryx",     "Climber",   "Semivoltine",  "Cold_stenothermal", "Low",
+  "Calhae", "Zygoptera", "Calopterygidae",   "Calopteryx",     "Climber",   "Univoltine",   "Thermophilic",      "Medium",
+  "Calxan", "Zygoptera", "Calopterygidae",   "Calopteryx",     "Climber",   "Univoltine",   "Mesothermal",       "Medium",
+  "Symfus", "Zygoptera", "Lestidae",         "Sympecma",       "Climber",   "Univoltine",   "Eurythermal",       "High",
+  "Chavir", "Zygoptera", "Lestidae",         "Chalcolestes",   "Climber",   "Univoltine",   "Mesothermal",       "Medium",
+  "Lesbar", "Zygoptera", "Lestidae",         "Lestes",         "Climber",   "Univoltine",   "Thermophilic",      "High",
+  "Pyrnym", "Zygoptera", "Coenagrionidae",   "Pyrrhosoma",     "Climber",   "Semivoltine",  "Cold_stenothermal", "Low",
+  "Coemer", "Zygoptera", "Coenagrionidae",   "Coenagrion",     "Climber",   "Semivoltine",  "Mesothermal",       "Low",
+  "Iscgra", "Zygoptera", "Coenagrionidae",   "Ischnura",       "Climber",   "Multivoltine", "Eurythermal",       "High",
+  "Enacya", "Zygoptera", "Coenagrionidae",   "Enallagma",      "Climber",   "Semivoltine",  "Cold_stenothermal", "High",
+  "Aescya", "Anisoptera", "Aeshnidae",       "Aeshna",         "Climber",   "Semivoltine",  "Cold_stenothermal", "Medium",
+  "Aesmix", "Anisoptera", "Aeshnidae",       "Aeshna",         "Climber",   "Univoltine",   "Eurythermal",       "High",
+  "Boyire", "Anisoptera", "Aeshnidae",       "Boyeria",        "Clasper",   "Semivoltine",  "Mesothermal",       "Medium",
+  "Anaimp", "Anisoptera", "Aeshnidae",       "Anax",           "Climber",   "Univoltine",   "Eurythermal",       "High",
+  "Onyunc", "Anisoptera", "Gomphidae",       "Onychogomphus",  "Burrower",  "Semivoltine",  "Mesothermal",       "Medium",
+  "Corbol", "Anisoptera", "Cordulegastridae","Cordulegaster",  "Burrower",  "Semivoltine",  "Cold_stenothermal", "Medium",
+  "Libdep", "Anisoptera", "Libellulidae",    "Libellula",      "Sprawler",  "Univoltine",   "Eurythermal",       "High",
+  "Ortcan", "Anisoptera", "Libellulidae",    "Orthetrum",      "Sprawler",  "Univoltine",   "Eurythermal",       "High",
+  "Ortchy", "Anisoptera", "Libellulidae",    "Orthetrum",      "Sprawler",  "Multivoltine", "Thermophilic",      "High",
+  "Ortbru", "Anisoptera", "Libellulidae",    "Orthetrum",      "Sprawler",  "Univoltine",   "Thermophilic",      "High",
+  "Ortcoe", "Anisoptera", "Libellulidae",    "Orthetrum",      "Sprawler",  "Univoltine",   "Mesothermal",       "Medium",
+  "Symfon", "Anisoptera", "Libellulidae",    "Sympetrum",      "Sprawler",  "Multivoltine", "Thermophilic",      "High",
+  "Symsin", "Anisoptera", "Libellulidae",    "Sympetrum",      "Sprawler",  "Univoltine",   "Thermophilic",      "High",
+  "Symstr", "Anisoptera", "Libellulidae",    "Sympetrum",      "Sprawler",  "Univoltine",   "Eurythermal",       "High",
+  "Symmer", "Anisoptera", "Libellulidae",    "Sympetrum",      "Sprawler",  "Univoltine",   "Thermophilic",      "High",
+  "Croery", "Anisoptera", "Libellulidae",    "Crocothemis",    "Sprawler",  "Multivoltine", "Thermophilic",      "High",
+  "Triann", "Anisoptera", "Libellulidae",    "Trithemis",      "Sprawler",  "Multivoltine", "Thermophilic",      "High",
+  "Trikir", "Anisoptera", "Libellulidae",    "Trithemis",      "Sprawler",  "Multivoltine", "Thermophilic",      "High",
+  "Zygtor", "Anisoptera", "Libellulidae",    "Zygonyx",        "Clasper",   "Univoltine",   "Thermophilic",      "High"
+) %>% as.data.frame()
+rownames(rasgos) <- rasgos$Especie
+rasgos <- rasgos[especies, ]
+rasgos_fd <- data.frame(
+  Gremio     = factor(rasgos$Gremio),
+  Voltinismo = ordered(rasgos$Voltinismo, levels = c("Semivoltine", "Univoltine", "Multivoltine")),
+  Termica    = ordered(rasgos$Termica, levels = c("Cold_stenothermal", "Mesothermal", "Eurythermal", "Thermophilic")),
+  Dispersion = ordered(rasgos$Dispersion, levels = c("Low", "Medium", "High")),
+  row.names  = rasgos$Especie)
+
+message(sprintf("    visitas = %d | estaciones totales = %d | estaciones analizadas (I-III, positivas) = %d | larvas = %d",
+                nrow(visitas), nrow(est_all), nrow(est), sum(Y)))
+
+# PART 2 ----
+# ==============================================================================
+# 2. FUNCIONES PROPIAS (sin dependencias de DarkDiv / mFD / zetadiv) -----------
+# ==============================================================================
+# Se reimplementan tres cálculos del manuscrito para poder (i) validarlos contra
+# las cifras publicadas y (ii) someterlos a modelos nulos y pruebas de sensibilidad.
+
+# --- 2.1 Dark diversity probabilística, método hipergeométrico ------------------
+# Carmona & Pärtel (2021, GEB 30:316). Devuelve probabilidades de pertenencia al pool.
+darkdiv_hiper <- function(x) {
+  x <- (as.matrix(x) > 0) * 1
+  x <- x[, colSums(x) > 0, drop = FALSE]
+  N <- nrow(x); n <- colSums(x)
+  M    <- crossprod(x)                                   # co-ocurrencias observadas
+  Mhat <- outer(n, n) / N                                # esperadas (hipergeométrica)
+  V    <- outer(n, n) * outer(N - n, N - n) / (N^2 * (N - 1))
+  SES  <- (M - Mhat) / sqrt(V)
+  SES[!is.finite(SES)] <- 0
+  ind  <- (x %*% SES) / rowSums(x)                       # media de la indicación de las especies presentes
+  P    <- pnorm(ind)
+  dark <- P; dark[x == 1] <- NA
+  pool <- P; pool[x == 1] <- 1
+  S_obs <- rowSums(x); DD <- rowSums(dark, na.rm = TRUE)
+  list(SES = SES, Prob = P, Dark = dark, Pool = pool,
+       resumen = data.frame(S_obs = S_obs, Dark = DD, Pool = S_obs + DD,
+                            Completitud_pct = 100 * S_obs / (S_obs + DD),
+                            Completitud_log = log(S_obs / DD), row.names = rownames(x)))
+}
+
+# --- 2.2 Números de Hill funcionales (Chao et al. 2019), tau = distancia media ---
+# Equivale a mFD::alpha.fd.hill(tau = "mean"). 'w' = abundancias; 'D' = distancias entre especies.
+fd_hill <- function(w, D, q = c(0, 1, 2), tau = NULL) {
+  D <- as.matrix(D); w <- as.matrix(w)[, rownames(D), drop = FALSE]
+  if (is.null(tau)) tau <- mean(as.dist(D))
+  Dt <- pmin(D, tau)
+  out <- t(apply(w, 1, function(wi) {
+    k <- wi > 0; p <- wi[k] / sum(wi[k])
+    a <- as.vector((1 - Dt[k, k, drop = FALSE] / tau) %*% p); v <- p / a
+    c(FD_q0 = sum(v), FD_q1 = exp(-sum(v * a * log(a))), FD_q2 = 1 / sum(v * a^2))
+  }))
+  as.data.frame(out[, paste0("FD_q", q), drop = FALSE])
+}
+gower_rasgos <- function(sp) FD::gowdis(rasgos_fd[sp, , drop = FALSE], ord = "classic")
+
+# --- 2.3 Diversidad zeta por Monte Carlo y ajuste exponencial vs. potencial -------
+# Misma lógica que zetadiv::Zeta.decline.mc (regresiones sobre log10 de zeta).
+zeta_mc <- function(pa, ordenes = 1:6, sam = 300) {
+  pa <- (as.matrix(pa) > 0) * 1; N <- nrow(pa)
+  z <- t(sapply(ordenes, function(k) {
+    if (k == 1) { v <- rowSums(pa) } else {
+      v <- replicate(sam, { i <- sample.int(N, k); sum(colSums(pa[i, , drop = FALSE]) == k) }) }
+    c(zeta = mean(v), sd = sd(v))
+  }))
+  d <- data.frame(orden = ordenes, zeta = z[, "zeta"], sd = z[, "sd"])
+  m_exp <- lm(log10(zeta) ~ orden, data = d); m_pot <- lm(log10(zeta) ~ log10(orden), data = d)
+  list(tabla = d, AIC = c(exponencial = AIC(m_exp), potencial = AIC(m_pot)))
+}
+
+# --- 2.4 Utilidades -------------------------------------------------------------
+fmt_p <- function(p) ifelse(p < 0.001, formatC(p, format = "e", digits = 2), sprintf("%.4f", p))
+guardar_png <- function(g, nombre, w = 9, h = 6) {
+  ggplot2::ggsave(file.path(dir_out, nombre), g, width = w, height = h, dpi = 300, bg = "white")
+  invisible(nombre)
+}
+tablas <- list()   # aquí se van acumulando todas las tablas que se exportan al final
+
+# PART 3 ----
+# ==============================================================================
+# 3. GRADIENTE ALTITUDINAL CON CEROS Y ESFUERZO: MODELOS HURDLE Y MIXTOS -------
+# ==============================================================================
+# Pregunta: ¿"amortiguan" de verdad los medios lénticos la caída altitudinal de la
+# diversidad? El manuscrito compara dos Spearman por separado y solo con estaciones
+# positivas. Aquí: (3.1) modelo hurdle con TODAS las estaciones de Clases I-III,
+# (3.2) riqueza por visita (esfuerzo constante), (3.3) temperatura del agua por visita.
+
+message("[3] Altitud, ceros y esfuerzo...")
+
+coef_tab <- function(m, modelo) {
+  s <- summary(m)$coefficients
+  bind_rows(lapply(names(s), function(k) if (!is.null(s[[k]]) && nrow(s[[k]]) > 0)
+    data.frame(Modelo = modelo, Componente = k, Termino = rownames(s[[k]]), Estimador = s[[k]][, 1], EE = s[[k]][, 2],
+               z = s[[k]][, 3], p = s[[k]][, 4], row.names = NULL)))
+}
+
+d13 <- est_all %>% filter(Clase %in% 1:3) %>%
+  mutate(Sistema = droplevels(Sistema), Clase_f = droplevels(Clase_f), alt_km = Altitude / 1000, lvis = log(N_visitas))
+
+# --- 3.0 ¿Depende la riqueza acumulada del número de visitas? --------------------
+tablas$Esfuerzo_vs_riqueza <- bind_rows(lapply(split(est, est$Sistema), function(d) {
+  ct <- suppressWarnings(cor.test(d$S, d$N_muestreos, method = "spearman"))
+  ca <- suppressWarnings(cor.test(d$Altitude, d$N_muestreos, method = "spearman"))
+  data.frame(Sistema = d$Sistema[1], n = nrow(d), rho_S_vs_visitas_positivas = ct$estimate, p = ct$p.value,
+             rho_altitud_vs_visitas = ca$estimate, p_alt = ca$p.value)
+}))
+tablas$Esfuerzo_por_cuenca <- est %>% group_by(Sistema, R_basin) %>%
+  summarise(n = n(), visitas_positivas_media = mean(N_muestreos), visitas_totales_media = mean(N_visitas_tot),
+            S_acumulada_media = mean(S), .groups = "drop")
+
+# --- 3.1 Modelo hurdle: P(sin odonatos) y riqueza condicionada -------------------
+# zi = probabilidad de estación SIN larvas; cond = riqueza cuando hay larvas (NB truncada)
+h_lin  <- glmmTMB(S ~ alt_km * Sistema + lvis + (1 | R_basin), ziformula = ~ alt_km * Sistema + lvis,
+                  family = truncated_nbinom2, data = d13)
+h_quad <- glmmTMB(S ~ poly(alt_km, 2) * Sistema + lvis + (1 | R_basin), ziformula = ~ poly(alt_km, 2) * Sistema + lvis,
+                  family = truncated_nbinom2, data = d13)
+h_noint <- glmmTMB(S ~ alt_km + Sistema + lvis + (1 | R_basin), ziformula = ~ alt_km * Sistema + lvis,
+                   family = truncated_nbinom2, data = d13)
+h_nozi  <- glmmTMB(S ~ alt_km * Sistema + lvis + (1 | R_basin), ziformula = ~ alt_km + Sistema + lvis,
+                   family = truncated_nbinom2, data = d13)
+tablas$Hurdle_coef <- bind_rows(coef_tab(h_lin, "Hurdle lineal"), coef_tab(h_quad, "Hurdle cuadrático"))
+tablas$Hurdle_contrastes <- data.frame(
+  Contraste = c("Interacción altitud x sistema en la riqueza condicionada (LRT)",
+                "Interacción altitud x sistema en P(sin odonatos) (LRT)",
+                "Término cuadrático de altitud (LRT, 4 gl)"),
+  Chi2 = c(anova(h_noint, h_lin)$Chisq[2], anova(h_nozi, h_lin)$Chisq[2], anova(h_lin, h_quad)$Chisq[2]),
+  gl   = c(anova(h_noint, h_lin)$`Chi Df`[2], anova(h_nozi, h_lin)$`Chi Df`[2], anova(h_lin, h_quad)$`Chi Df`[2]),
+  p    = c(anova(h_noint, h_lin)$`Pr(>Chisq)`[2], anova(h_nozi, h_lin)$`Pr(>Chisq)`[2], anova(h_lin, h_quad)$`Pr(>Chisq)`[2]),
+  AIC_lineal = AIC(h_lin), AIC_cuadratico = AIC(h_quad))
+h_best <- if (AIC(h_quad) < AIC(h_lin) - 2) h_quad else h_lin
+
+# Predicciones marginales (4 visitas, efecto aleatorio de cuenca en cero)
+nd <- expand.grid(alt_km = seq(0.3, 3.0, by = 0.1), Sistema = levels(d13$Sistema), lvis = log(4), R_basin = NA)
+nd$P_ocupada   <- 1 - predict(h_best, nd, type = "zprob", re.form = NA)
+nd$S_cond      <- predict(h_best, nd, type = "conditional", re.form = NA)
+mu_nb <- predict(h_best, nd, type = "link", re.form = NA)                     # media de la NB sin truncar (escala log)
+nd$S_esperada  <- nd$P_ocupada * nd$S_cond
+# solo se predice dentro del rango altitudinal muestreado de cada sistema
+rng <- d13 %>% group_by(Sistema) %>% summarise(lo = min(alt_km), hi = max(alt_km))
+nd <- nd %>% left_join(rng, by = "Sistema") %>% filter(alt_km >= lo - 0.05, alt_km <= hi + 0.05) %>% select(-lo, -hi, -R_basin)
+tablas$Hurdle_predicciones <- nd %>% filter(round(alt_km * 10) %in% c(5, 10, 15, 20, 25, 30)) %>% mutate(Altitud_m = alt_km * 1000)
+pred_hurdle <- nd
+
+# Diagnóstico (DHARMa) y autocorrelación espacial de los residuos
+set.seed(1); res_h <- simulateResiduals(h_best, n = 1000, plot = FALSE)
+tablas$Hurdle_diagnostico <- data.frame(
+  Prueba = c("Uniformidad (KS)", "Dispersión", "I de Moran de los residuos"),
+  p = c(testUniformity(res_h, plot = FALSE)$p.value, testDispersion(res_h, plot = FALSE)$p.value,
+        testSpatialAutocorrelation(res_h, x = d13$UTM_X + rnorm(nrow(d13), 0, 0.01), y = d13$UTM_Y, plot = FALSE)$p.value))
+
+# Tabla descriptiva: ocupación por piso bioclimático y clase
+tablas$Ocupacion_por_piso <- d13 %>%
+  mutate(Piso = cut(Altitude, c(0, 600, 1400, 2000, 2800, 3500), labels = c("Termo (<600)", "Meso (600-1400)", "Supra (1400-2000)", "Oro (2000-2800)", "Crioro (>2800)"))) %>%
+  group_by(Clase_f, Piso) %>% summarise(Muestreadas = n(), Con_larvas = sum(Ocupada), S_media_incl_ceros = mean(S), .groups = "drop")
+
+# --- 3.2 Riqueza POR VISITA (mismo esfuerzo en todas las observaciones) ----------
+vis13 <- visitas %>% inner_join(d13 %>% select(S_station, Clase_est = Clase, Sistema, alt_km), by = "S_station") %>%
+  filter(Habitat %in% 1:3) %>%
+  mutate(S_vis = rowSums(across(all_of(especies)) > 0), N_vis = rowSums(across(all_of(especies))),
+         s1 = sin(2 * pi * doy / 365.25), c1 = cos(2 * pi * doy / 365.25))
+v_full  <- glmmTMB(S_vis ~ alt_km * Sistema + Estacion_anio + (1 | S_station) + (1 | R_basin), family = nbinom2, data = vis13)
+v_noint <- update(v_full, . ~ . - alt_km:Sistema)
+tablas$Riqueza_por_visita_coef <- coef_tab(v_full, "Riqueza por visita (NB, estación y cuenca aleatorias)")
+tablas$Riqueza_por_visita_LRT <- data.frame(Contraste = "Interacción altitud x sistema", Chi2 = anova(v_noint, v_full)$Chisq[2],
+                                            p = anova(v_noint, v_full)$`Pr(>Chisq)`[2])
+# cuencas en lóticos, controlando altitud, estación del año y estación de muestreo
+v_lot  <- glmmTMB(S_vis ~ R_basin + alt_km + Estacion_anio + (1 | S_station), family = nbinom2, data = filter(vis13, Sistema == "Lotico"))
+v_lot0 <- update(v_lot, . ~ . - R_basin)
+tablas$Riqueza_visita_cuencas_lotico <- bind_rows(coef_tab(v_lot, "Lóticos: cuenca + altitud + estación del año"),
+                                                  data.frame(Modelo = "LRT efecto cuenca", Componente = "cond", Termino = "R_basin (4 gl)", Estimador = NA, EE = NA,
+                                                             z = anova(v_lot0, v_lot)$Chisq[2], p = anova(v_lot0, v_lot)$`Pr(>Chisq)`[2]))
+
+# --- 3.3 ¿Amortiguan térmicamente los lénticos? Temperatura del agua por visita ---
+vis13$alt_c <- vis13$alt_km - 1.5          # altitud centrada en 1500 m: el efecto 'Sistema' se lee a esa cota
+t_full  <- glmmTMB(T_wat ~ alt_c * Sistema + (s1 + c1) * Sistema + (1 | S_station), data = vis13)
+t_noint <- update(t_full, . ~ . - alt_c:Sistema)
+b <- glmmTMB::fixef(t_full)$cond; V <- vcov(t_full)$cond; ix <- "alt_c:SistemaLentico"
+grad_len <- b["alt_c"] + b[ix]
+se_len   <- sqrt(V["alt_c", "alt_c"] + V[ix, ix] + 2 * V["alt_c", ix])
+ver <- filter(vis13, Estacion_anio == "Verano")
+t_ver <- glmmTMB(T_wat ~ alt_c * Sistema + (1 | S_station), data = ver)
+bv <- glmmTMB::fixef(t_ver)$cond; Vv <- vcov(t_ver)$cond
+tablas$Temperatura_gradiente <- data.frame(
+  Cantidad = c("Gradiente lóticos (°C por 1000 m)", "Gradiente lénticos (°C por 1000 m)", "Diferencia de gradiente léntico - lótico",
+               "LRT interacción altitud x sistema (p)", "Léntico - lótico a 1500 m, media anual (°C)",
+               "Solo verano: gradiente lóticos", "Solo verano: gradiente lénticos", "Solo verano: léntico - lótico a 1500 m (°C)"),
+  Estimador = c(b["alt_c"], grad_len, b[ix], anova(t_noint, t_full)$`Pr(>Chisq)`[2], b["SistemaLentico"],
+                bv["alt_c"], bv["alt_c"] + bv[ix], bv["SistemaLentico"]),
+  EE = c(sqrt(V["alt_c", "alt_c"]), se_len, sqrt(V[ix, ix]), NA, sqrt(V["SistemaLentico", "SistemaLentico"]),
+         sqrt(Vv["alt_c", "alt_c"]), sqrt(Vv["alt_c", "alt_c"] + Vv[ix, ix] + 2 * Vv["alt_c", ix]), sqrt(Vv["SistemaLentico", "SistemaLentico"])))
+tablas$Temperatura_coef <- coef_tab(t_full, "T_wat por visita (LMM con armónico estacional)")
+
+# PART 4 ----
+# ==============================================================================
+# 4. DETECCIÓN IMPERFECTA: MODELO DE OCUPACIÓN MULTIESPECIE "APILADO" ----------
+# ==============================================================================
+# Las visitas repetidas (1-9 por estación) permiten separar ocupación (psi) de
+# detección por visita (p). Se apilan las especies (estación x especie = "sitio")
+# con efectos aleatorios de especie en psi y en p (unmarked >= 1.1, vía TMB).
+# Supuesto: el estado de ocupación de cada estación no cambia durante 2012-2014;
+# la fenología larvaria se absorbe en p mediante especie x estación del año.
+
+message("[4] Modelo de ocupación con detección imperfecta...")
+suppressPackageStartupMessages(library(unmarked))
+
+st_occ <- d13 %>% arrange(S_station)
+vis_occ <- visitas %>% filter(S_station %in% st_occ$S_station) %>% arrange(S_station, Date) %>%
+  group_by(S_station) %>% mutate(k = row_number()) %>% ungroup()
+K <- max(vis_occ$k)
+# especies con suficiente información: detectadas en >= 8 estaciones
+n_est_sp <- colSums(as.matrix(st_occ[, especies]) > 0)
+sp_occ <- names(n_est_sp)[n_est_sp >= 8]
+
+idx <- cbind(match(vis_occ$S_station, st_occ$S_station), vis_occ$k)
+mk <- function(v) { m <- matrix(NA, nrow(st_occ), K); m[idx] <- v; m }
+season_m <- mk(as.character(vis_occ$Estacion_anio))
+y_list <- lapply(sp_occ, function(s) mk(as.integer(vis_occ[[s]] > 0)))
+
+y_stack   <- do.call(rbind, y_list)
+site_cov  <- data.frame(
+  sp      = factor(rep(sp_occ, each = nrow(st_occ))),
+  station = rep(st_occ$S_station, times = length(sp_occ)),
+  alt_z   = rep(as.numeric(scale(st_occ$alt_km)), times = length(sp_occ)),
+  lentico = rep(as.integer(st_occ$Sistema == "Lentico"), times = length(sp_occ)))
+season_stack <- do.call(rbind, rep(list(season_m), length(sp_occ)))
+# fenología específica: pendientes aleatorias de primavera y verano por especie (referencia: otoño-invierno)
+obs_cov <- list(prim = (season_stack == "Primavera") * 1, ver = (season_stack == "Verano") * 1)
+umf <- unmarkedFrameOccu(y = y_stack, siteCovs = site_cov, obsCovs = obs_cov)
+
+occ_fit <- occu(~ prim + ver + (1 | sp) + (0 + prim | sp) + (0 + ver | sp)
+                ~ alt_z * lentico + (1 | sp) + (0 + alt_z | sp) + (0 + lentico | sp), data = umf)
+
+co <- function(tp) { s <- summary(occ_fit[tp]); data.frame(Submodelo = tp, Termino = rownames(s), s, row.names = NULL, check.names = FALSE) }
+sink(tempfile()); tab_occ <- bind_rows(co("state"), co("det")); sink()
+names(tab_occ)[3:6] <- c("Estimador", "EE", "z", "p")
+tablas$Ocupacion_coef <- tab_occ
+tablas$Ocupacion_var_aleatorios <- bind_rows(
+  data.frame(Submodelo = "state", unmarked::sigma(occ_fit, "state")), data.frame(Submodelo = "det", unmarked::sigma(occ_fit, "det")))
+
+# Detección por visita, por especie y estación del año (incluye efectos aleatorios)
+nd_det <- expand.grid(sp = sp_occ, season = levels(visitas$Estacion_anio), stringsAsFactors = FALSE)
+nd_det$prim <- (nd_det$season == "Primavera") * 1; nd_det$ver <- (nd_det$season == "Verano") * 1
+nd_det$sp <- factor(nd_det$sp, levels = levels(site_cov$sp))
+pd <- predict(occ_fit, type = "det", newdata = nd_det)
+det_sp <- cbind(nd_det[, c("sp", "season")], p = pd$Predicted) %>%
+  pivot_wider(names_from = season, values_from = p) %>%
+  mutate(p_media = rowMeans(across(-sp)),
+         P_detectar_en_2_visitas = 1 - (1 - p_media)^2, P_detectar_en_4_visitas = 1 - (1 - p_media)^4,
+         Estaciones_con_deteccion = n_est_sp[as.character(sp)]) %>% arrange(desc(p_media))
+tablas$Deteccion_por_especie <- as.data.frame(det_sp)
+
+# Riqueza corregida por detección: suma de P(presente | datos) por estación (Bayes empírico)
+set.seed(1); re <- unmarked::ranef(occ_fit)
+z_post <- bup(re, stat = "mean")
+riq_corr <- data.frame(S_station = site_cov$station, z = z_post) %>% group_by(S_station) %>% summarise(S_corregida = sum(z))
+obs_sub <- rowSums(as.matrix(st_occ[, sp_occ]) > 0)
+occ_est <- st_occ %>% select(S_station, R_basin, Sistema, Clase_f, Altitude, N_visitas) %>%
+  mutate(S_obs_modelo = obs_sub) %>% left_join(riq_corr, by = "S_station") %>%
+  mutate(Especies_no_detectadas_esperadas = S_corregida - S_obs_modelo)
+tablas$Riqueza_corregida_resumen <- occ_est %>% mutate(Visitas = cut(N_visitas, c(0, 2, 4, 9), labels = c("1-2", "3-4", "5-9"))) %>%
+  group_by(Sistema, Visitas) %>% summarise(n = n(), S_observada = mean(S_obs_modelo), S_corregida = mean(S_corregida),
+                                           Deficit_medio = mean(Especies_no_detectadas_esperadas), .groups = "drop")
+tablas$Riqueza_corregida_estaciones <- occ_est
+tablas$Ocupacion_info <- data.frame(Estaciones = nrow(st_occ), Especies_modeladas = length(sp_occ), Max_visitas = K,
+                                    Deteccion_media_por_visita = mean(det_sp$p_media), AIC = occ_fit@AIC)
+
+# PART 5 ----
+# ==============================================================================
+# 5. MODELOS NULOS Y PRUEBAS DE ROBUSTEZ DE LAS MÉTRICAS DEL MANUSCRITO --------
+# ==============================================================================
+message("[5] Modelos nulos (zeta exacta, dark diversity, FD, Raup-Crick, beta)...")
+
+lot <- est$Sistema == "Lotico"; len <- est$Sistema == "Lentico"
+sistemas <- list(Lotico = lot, Lentico = len)
+pcor_sp <- function(x, y, z) {       # Spearman parcial de x e y controlando z
+  ok <- complete.cases(x, y, z); rx <- resid(lm(rank(x[ok]) ~ rank(z[ok]))); ry <- resid(lm(rank(y[ok]) ~ rank(z[ok])))
+  ct <- cor.test(rx, ry); c(rho = unname(ct$estimate), p = ct$p.value)
+}
+
+# --- 5.1 Zeta diversidad EXACTA ---------------------------------------------------
+# Con el esquema "todas las combinaciones", zeta_k = sum_i C(n_i, k) / C(N, k): depende solo de las
+# frecuencias de ocupación de las especies. No hace falta Monte Carlo (ni semilla).
+zeta_exacta <- function(pa, ordenes = 1:6) {
+  pa <- (as.matrix(pa) > 0) * 1; n <- colSums(pa); N <- nrow(pa)
+  d <- data.frame(orden = ordenes, zeta = sapply(ordenes, function(k) sum(choose(n, k)) / choose(N, k)))
+  list(tabla = d, AIC = c(exponencial = AIC(lm(log10(zeta) ~ orden, d)), potencial = AIC(lm(log10(zeta) ~ log10(orden), d))))
+}
+tablas$Zeta_exacta <- bind_rows(lapply(names(sistemas), function(s) {
+  ze <- zeta_exacta(Ypa[sistemas[[s]], ])
+  set.seed(1); mc <- t(replicate(20, zeta_mc(Ypa[sistemas[[s]], ], 1:6, 300)$AIC))
+  data.frame(Sistema = s, t(setNames(round(ze$tabla$zeta, 3), paste0("zeta", 1:6))),
+             AIC_exponencial = ze$AIC["exponencial"], AIC_potencial = ze$AIC["potencial"],
+             Delta_AIC_exp_menos_pot = ze$AIC["exponencial"] - ze$AIC["potencial"],
+             MC300_rango_AIC_exp = paste(round(range(mc[, 1]), 1), collapse = " a "),
+             MC300_rango_AIC_pot = paste(round(range(mc[, 2]), 1), collapse = " a "),
+             MC300_veces_gana_potencial_de_20 = sum(mc[, 2] < mc[, 1]), row.names = NULL)
+}))
+
+# --- 5.2 Dark diversity: ¿qué mide la "completitud"? -------------------------------
+dd_res <- lapply(sistemas, function(i) darkdiv_hiper(Y[i, ]))
+tablas$DarkDiv_dependencia_de_S <- bind_rows(lapply(names(sistemas), function(s) {
+  i <- sistemas[[s]]; r <- dd_res[[s]]$resumen; d <- est[i, ]
+  P <- dd_res[[s]]$Dark                                   # probabilidades de las especies ausentes
+  dark90 <- rowSums(P > 0.9, na.rm = TRUE)                # dark diversity "estricta" (P > 0,9)
+  data.frame(Sistema = s, n = sum(i),
+             rho_completitud_vs_S = cor(r$Completitud_pct, r$S_obs, method = "spearman"),
+             R2_completitud_explicado_por_S = summary(lm(r$Completitud_pct ~ factor(r$S_obs)))$r.squared,
+             Prob_media_especie_ausente = mean(P, na.rm = TRUE),
+             rho_completitud_vs_altitud = cor(r$Completitud_pct, d$Altitude, method = "spearman"),
+             rho_parcial_completitud_altitud_dado_S = pcor_sp(r$Completitud_pct, d$Altitude, r$S_obs)["rho"],
+             p_parcial = pcor_sp(r$Completitud_pct, d$Altitude, r$S_obs)["p"],
+             Dark_estricta_media = mean(dark90),
+             rho_dark_estricta_vs_altitud = suppressWarnings(cor(dark90, d$Altitude, method = "spearman")), row.names = NULL)
+}))
+dd_est <- bind_rows(lapply(names(sistemas), function(s) cbind(est[sistemas[[s]], c("S_station", "R_basin", "Clase_f", "Altitude")], dd_res[[s]]$resumen)))
+tablas$DarkDiv_por_clase <- dd_est %>% group_by(Clase_f) %>%
+  summarise(n = n(), Dark = sprintf("%.2f ± %.2f", mean(Dark), sd(Dark)), Pool = sprintf("%.2f ± %.2f", mean(Pool), sd(Pool)),
+            Completitud_pct = sprintf("%.2f ± %.2f", mean(Completitud_pct), sd(Completitud_pct)), .groups = "drop")
+
+# --- 5.3 Diversidad funcional frente a un modelo nulo de identidad de especies -----
+# Se barajan las etiquetas de especie en la matriz de distancias de rasgos (999 veces):
+# conserva riqueza y abundancias de cada estación. SES < 0 = más redundancia de la esperada por azar.
+set.seed(2026)
+fd_nulo <- function(i, nperm = 999) {
+  sp <- especies[colSums(Y[i, ]) > 0]; D <- as.matrix(gower_rasgos(sp)); w <- Y[i, sp]
+  obs <- fd_hill(w, D); S <- rowSums(w > 0)
+  sim1 <- sim0 <- matrix(NA, nrow(w), nperm)
+  for (b in seq_len(nperm)) { o <- sample(length(sp)); Db <- D[o, o]; dimnames(Db) <- dimnames(D)
+  f <- fd_hill(w, Db, tau = mean(as.dist(D))); sim1[, b] <- f$FD_q1; sim0[, b] <- f$FD_q0 }
+  data.frame(S_station = rownames(w), S = S, FD_q0 = obs$FD_q0, FD_q1 = obs$FD_q1, Redundancia_pct = 100 * (1 - obs$FD_q0 / S),
+             SES_FD_q0 = (obs$FD_q0 - rowMeans(sim0)) / apply(sim0, 1, sd), SES_FD_q1 = (obs$FD_q1 - rowMeans(sim1)) / apply(sim1, 1, sd))
+}
+fd_est <- bind_rows(lapply(sistemas, fd_nulo)) %>% left_join(est[, c("S_station", "R_basin", "Sistema", "Clase_f", "Altitude")], by = "S_station")
+fd2 <- filter(fd_est, S >= 2)
+tablas$FD_modelo_nulo <- bind_rows(lapply(split(fd2, fd2$Sistema), function(d) {
+  sp_ <- function(v) suppressWarnings(cor.test(v, d$Altitude, method = "spearman"))
+  data.frame(Sistema = d$Sistema[1], n_S_mayor_igual_2 = nrow(d),
+             SES_FD_q1_media = mean(d$SES_FD_q1), p_Wilcoxon_SES_distinto_0 = wilcox.test(d$SES_FD_q1)$p.value,
+             rho_SES_FD_q1_vs_altitud = sp_(d$SES_FD_q1)$estimate, p_SES = sp_(d$SES_FD_q1)$p.value,
+             rho_redundancia_vs_altitud_solo_S2 = sp_(d$Redundancia_pct)$estimate, p_red = sp_(d$Redundancia_pct)$p.value)
+}))
+tablas$FD_redundancia_todas <- bind_rows(lapply(split(fd_est, fd_est$Sistema), function(d) {
+  data.frame(Sistema = d$Sistema[1], n = nrow(d), Estaciones_S1 = sum(d$S == 1),
+             rho_redundancia_vs_altitud = cor(d$Redundancia_pct, d$Altitude, method = "spearman"),
+             rho_redundancia_vs_S = cor(d$Redundancia_pct, d$S, method = "spearman"),
+             rho_parcial_redundancia_altitud_dado_S = pcor_sp(d$Redundancia_pct, d$Altitude, d$S)["rho"],
+             p_parcial = pcor_sp(d$Redundancia_pct, d$Altitude, d$S)["p"], row.names = NULL)
+}))
+tablas$FD_por_clase <- fd_est %>% group_by(Clase_f) %>%
+  summarise(n = n(), FD_q0 = sprintf("%.2f ± %.2f", mean(FD_q0), sd(FD_q0)), FD_q1 = sprintf("%.2f ± %.2f", mean(FD_q1), sd(FD_q1)),
+            Redundancia_pct = sprintf("%.1f ± %.1f", mean(Redundancia_pct), sd(Redundancia_pct)),
+            SES_FD_q1_S2 = sprintf("%.2f (n = %d)", mean(SES_FD_q1[S >= 2]), sum(S >= 2)), .groups = "drop")
+
+# --- 5.4 Raup-Crick: fracción de pares deterministas vs. indistinguibles del azar ---
+set.seed(2026)
+rc_tab <- function(i, s) {
+  rc <- as.matrix(vegan::raupcrick(Ypa[i, colSums(Ypa[i, ]) > 0], null = "r1", nsimul = 999))
+  misma <- outer(as.character(est$R_basin[i]), as.character(est$R_basin[i]), "==")
+  ut <- upper.tri(rc)
+  f <- function(sel, nom) data.frame(Sistema = s, Pares = nom, n_pares = sum(sel),
+                                     Mas_similares_que_azar_pct = 100 * mean(rc[sel] < 0.025),
+                                     Indistinguibles_del_azar_pct = 100 * mean(rc[sel] >= 0.025 & rc[sel] <= 0.975),
+                                     Mas_distintos_que_azar_pct = 100 * mean(rc[sel] > 0.975))
+  bind_rows(f(ut, "Todos"), f(ut & misma, "Misma cuenca"), f(ut & !misma, "Distinta cuenca"))
+}
+# El test tiene poca potencia entre estaciones muy pobres; se repite solo con estaciones de S >= 3
+tablas$RaupCrick <- bind_rows(rc_tab(lot, "Lotico"), rc_tab(len, "Lentico"),
+                              rc_tab(lot & est$S >= 3, "Lotico (S >= 3)"), rc_tab(len & est$S >= 3, "Lentico (S >= 3)"))
+
+# --- 5.5 Partición beta multi-sitio y anidamiento frente a un nulo de márgenes fijos ----
+# beta.SIM, beta.SNE y beta.SOR multi-sitio (Baselga 2010) son función exacta de las riquezas por
+# estación y de las frecuencias de las especies: bajo un nulo que fija ambos márgenes NO varían
+# (DE nula = 0). La estructura más allá de los márgenes se contrasta con NODF y con el C-score.
+set.seed(2026)
+ses_beta <- function(i, nom, nsim = 199) {
+  m <- Ypa[i, colSums(Ypa[i, ]) > 0, drop = FALSE]
+  o <- vegan::oecosimu(m, function(x) unlist(betapart::beta.multi(x)), method = "quasiswap", nsimul = 49)
+  st <- vegan::oecosimu(m, function(x) c(NODF = unname(vegan::nestednodf(x)$statistic["NODF"]), C_score = unname(vegan::nestedchecker(x)$C.score)),
+                        method = "quasiswap", nsimul = nsim)
+  data.frame(Grupo = nom, n = nrow(m), Especies = ncol(m), Estadistico = c("beta.SIM", "beta.SNE", "beta.SOR", "NODF (anidamiento)", "C-score (segregación)"),
+             Observado = c(o$statistic, st$statistic), Media_nula = c(o$oecosimu$means, st$oecosimu$means),
+             DE_nula = c(apply(o$oecosimu$simulated, 1, sd), apply(st$oecosimu$simulated, 1, sd)),
+             SES = c(rep(NA, 3), st$oecosimu$z), p = c(rep(NA, 3), st$oecosimu$pval), row.names = NULL)
+}
+tablas$Beta_SES <- bind_rows(ses_beta(lot, "Lóticos (todos)"), ses_beta(len, "Lénticos (todos)"),
+                             ses_beta(lot & est$R_basin == "Fardes", "Lóticos Fardes"))
+
+# --- 5.6 ¿Menor beta en lóticos? Depende de la métrica y de n -----------------------
+bd <- function(m) { h <- vegan::decostand(m[, colSums(m) > 0, drop = FALSE], "hellinger"); sum(scale(h, scale = FALSE)^2) / (nrow(h) - 1) }  # BDtotal
+set.seed(2026)
+sub62 <- replicate(200, { j <- sample(which(lot), sum(len)); c(bd(Y[j, ]), bd(Ypa[j, ]), betapart::beta.multi(Ypa[j, colSums(Ypa[j, ]) > 0])$beta.SOR) })
+tablas$Beta_lotico_vs_lentico <- data.frame(
+  Metrica = c("BDtotal Hellinger (abundancia)", "BDtotal Hellinger (presencia)", "beta.SOR multi-sitio", "Beta multiplicativa (gamma / alfa media)",
+              "Sorensen medio entre pares", "Dominancia de la especie más abundante (%)"),
+  Lotico = c(bd(Y[lot, ]), bd(Ypa[lot, ]), betapart::beta.multi(Ypa[lot, colSums(Ypa[lot, ]) > 0])$beta.SOR,
+             sum(colSums(Y[lot, ]) > 0) / mean(est$S[lot]), mean(vegan::vegdist(Ypa[lot, ], "bray")), 100 * max(colSums(Y[lot, ])) / sum(Y[lot, ])),
+  Lotico_submuestreado_a_n_lentico = c(rowMeans(sub62), NA, NA, NA),
+  Lentico = c(bd(Y[len, ]), bd(Ypa[len, ]), betapart::beta.multi(Ypa[len, colSums(Ypa[len, ]) > 0])$beta.SOR,
+              sum(colSums(Y[len, ]) > 0) / mean(est$S[len]), mean(vegan::vegdist(Ypa[len, ], "bray")), 100 * max(colSums(Y[len, ])) / sum(Y[len, ])))
+
+# --- 5.7 LCBD: significación con corrección múltiple y relación con la riqueza ------
+set.seed(2026)
+tablas$LCBD_robustez <- bind_rows(lapply(names(sistemas), function(s) {
+  i <- sistemas[[s]]; b <- adespatial::beta.div(Y[i, ], "hellinger", nperm = 999)
+  data.frame(Sistema = s, n = sum(i), BDtotal = b$beta["BDtotal"], Significativas_p05_sin_corregir = sum(b$p.LCBD <= 0.05),
+             Esperadas_por_azar = 0.05 * sum(i), Significativas_Holm = sum(p.adjust(b$p.LCBD, "holm") <= 0.05),
+             Significativas_FDR = sum(p.adjust(b$p.LCBD, "BH") <= 0.05),
+             rho_LCBD_vs_S = cor(b$LCBD, est$S[i], method = "spearman"), row.names = NULL)
+}))
+
+# PART 6 ----
+# ==============================================================================
+# 6. ESPECIALIZACIÓN DE HÁBITAT CON SOPORTE ESTADÍSTICO ------------------------
+# ==============================================================================
+# El manuscrito llama "puente" a toda especie con >= 1 larva en ambos sistemas.
+# Aquí: (6.1) clasificación multinomial CLAM (Chazdon et al. 2011), (6.2) IndVal
+# con permutaciones, (6.3) ¿ocupan las especies compartidas cotas más altas en lénticos?
+
+message("[6] CLAM, IndVal y nicho altitudinal por sistema...")
+suppressPackageStartupMessages(library(indicspecies))
+
+# --- 6.1 CLAM ---------------------------------------------------------------------
+clam_tab <- function(y, g, etiquetas) {
+  g <- droplevels(g); y <- y[, colSums(y) > 0, drop = FALSE]
+  cl <- vegan::clamtest(y, g, coverage.limit = 10, specialization = 2/3, alpha = 0.005)
+  ab <- t(rowsum(y, g)); oc <- t(rowsum((y > 0) * 1, g))
+  d <- data.frame(Especie = cl$Species, ab[cl$Species, levels(g), drop = FALSE], oc[cl$Species, levels(g), drop = FALSE], Clase_CLAM = as.character(cl$Classes))
+  names(d)[2:5] <- c(paste0("Larvas_", etiquetas), paste0("Estaciones_", etiquetas))
+  d$Rol_por_presencia <- ifelse(d[[2]] > 0 & d[[3]] > 0, "Puente", ifelse(d[[2]] > 0, paste("Exclusiva", etiquetas[1]), paste("Exclusiva", etiquetas[2])))
+  d$Clase_CLAM <- gsub("Specialist_", "Especialista ", gsub("Generalist", "Generalista", gsub("Too_rare", "Demasiado rara", d$Clase_CLAM)))
+  d[order(d$Clase_CLAM, -rowSums(d[, 2:3])), ]
+}
+tablas$CLAM_lotico_vs_lentico <- clam_tab(Y, est$Sistema, c("lotico", "lentico"))
+tablas$CLAM_natural_vs_artificial <- clam_tab(Y[len, ], est$Clase_f[len], c("natural", "artificial"))
+res_clam <- function(d, nom) d %>% mutate(Comparacion = nom, Rol_presencia = sub(" .*", "", Rol_por_presencia)) %>%
+  count(Comparacion, Rol_presencia, CLAM = Clase_CLAM, name = "N_especies")
+tablas$CLAM_resumen <- bind_rows(res_clam(tablas$CLAM_lotico_vs_lentico, "Lótico vs léntico"),
+                                 res_clam(tablas$CLAM_natural_vs_artificial, "Natural vs artificial"))
+
+# --- 6.2 IndVal sobre las tres clases (con combinaciones de clases) -----------------
+set.seed(2026)
+iv <- multipatt(Y[, colSums(Y) > 0], est$Clase_f, func = "IndVal.g", duleg = FALSE, control = how(nperm = 9999))
+ivs <- iv$sign; combos <- colnames(iv$comb)
+tablas$IndVal_clases <- data.frame(Especie = rownames(ivs), Grupo_indicado = combos[ivs$index], IndVal = ivs$stat, p = ivs$p.value) %>%
+  mutate(p_BH = p.adjust(p, "BH")) %>% arrange(p, desc(IndVal))
+
+# --- 6.3 Nicho altitudinal de las especies compartidas: lótico vs léntico -----------
+# Para comparar con justicia se resta la altitud media de las estaciones MUESTREADAS en cada sistema.
+disp <- tapply(d13$Altitude, d13$Sistema, mean)
+nicho <- bind_rows(lapply(especies, function(s) {
+  a_lo <- est$Altitude[lot & Ypa[, s] == 1]; a_le <- est$Altitude[len & Ypa[, s] == 1]
+  if (length(a_lo) < 5 || length(a_le) < 5) return(NULL)
+  data.frame(Especie = s, n_lotico = length(a_lo), n_lentico = length(a_le),
+             Alt_media_lotico = mean(a_lo), Alt_media_lentico = mean(a_le), Alt_max_lotico = max(a_lo), Alt_max_lentico = max(a_le))
+})) %>% mutate(Dif_media = Alt_media_lentico - Alt_media_lotico,
+               Dif_media_corregida_disponibilidad = (Alt_media_lentico - disp["Lentico"]) - (Alt_media_lotico - disp["Lotico"]),
+               Dif_maxima = Alt_max_lentico - Alt_max_lotico)
+tablas$Nicho_altitudinal_compartidas <- nicho
+wt <- function(v) suppressWarnings(wilcox.test(v))
+tablas$Nicho_altitudinal_test <- data.frame(
+  Contraste = c("Altitud media léntico - lótico", "Ídem, corregida por disponibilidad de estaciones", "Altitud máxima léntico - lótico"),
+  n_especies = nrow(nicho),
+  Mediana_m = c(median(nicho$Dif_media), median(nicho$Dif_media_corregida_disponibilidad), median(nicho$Dif_maxima)),
+  Especies_con_diferencia_positiva = c(sum(nicho$Dif_media > 0), sum(nicho$Dif_media_corregida_disponibilidad > 0), sum(nicho$Dif_maxima > 0)),
+  p_Wilcoxon_pareado = c(wt(nicho$Dif_media)$p.value, wt(nicho$Dif_media_corregida_disponibilidad)$p.value, wt(nicho$Dif_maxima)$p.value),
+  Alt_media_estaciones_muestreadas_lotico = disp["Lotico"], Alt_media_estaciones_muestreadas_lentico = disp["Lentico"], row.names = NULL)
+
+# PART 7 ----
+# ==============================================================================
+# 7. RASGOS x AMBIENTE (CUARTA ESQUINA) Y CO-OCURRENCIA RESIDUAL CON ESFUERZO --
+# ==============================================================================
+# (7.1) GLMM multiespecie tipo "cuarta esquina" (Jamil et al. 2013; ter Braak 2019, MLM3):
+#       presencia ~ ambiente x rasgo, con pendientes aleatorias por especie e intercepto
+#       aleatorio por estación. Contrasta directamente el filtrado por rasgos.
+# (7.2) Correlaciones residuales entre especies (GLM binomial negativo por especie) con y sin
+#       control del esfuerzo: ¿son "asociaciones bióticas" o un factor común de estación?
+
+message("[7] Rasgos x ambiente y co-ocurrencia residual...")
+
+z <- function(x) as.numeric(scale(x))
+sp_mod <- especies[colSums(Ypa) >= 3]
+est_z <- est %>% transmute(S_station, R_basin, lentico = as.integer(Sistema == "Lentico"), alt_z = z(Altitude),
+                           ec_z = z(log10(EC)), tw_z = z(T_wat), amb_z = z(Amb_q), lvis = log(N_visitas_tot), lpos = log(N_muestreos))
+ras_z <- data.frame(sp = sp_mod, Term_z = z(as.integer(rasgos_fd[sp_mod, "Termica"])), Volt_z = z(as.integer(rasgos_fd[sp_mod, "Voltinismo"])),
+                    Disp_z = z(as.integer(rasgos_fd[sp_mod, "Dispersion"])), Sprawler = as.integer(rasgos_fd[sp_mod, "Gremio"] == "Sprawler"))
+largo <- as.data.frame(as.table(Ypa[, sp_mod])) %>% setNames(c("S_station", "sp", "pa")) %>%
+  mutate(S_station = as.character(S_station), sp = as.character(sp)) %>%
+  left_join(est_z, by = "S_station") %>% left_join(ras_z, by = "sp") %>% mutate(sp = factor(sp), S_station = factor(S_station))
+
+# --- 7.1 Cuarta esquina --------------------------------------------------------------
+f_al <- "(1 | S_station) + (1 | sp) + (0 + alt_z | sp) + (0 + lentico | sp) + (0 + ec_z | sp)"
+m4_0 <- glmmTMB(as.formula(paste("pa ~ alt_z + lentico + ec_z + lvis + Term_z + Volt_z + Disp_z + Sprawler +", f_al)), family = binomial, data = largo)
+m4_1 <- glmmTMB(as.formula(paste("pa ~ alt_z + lentico + ec_z + lvis + Term_z + Volt_z + Disp_z + Sprawler +",
+                                 "alt_z:(Term_z + Volt_z + Disp_z) + lentico:(Term_z + Volt_z + Disp_z + Sprawler) + ec_z:(Term_z + Volt_z + Disp_z) +", f_al)),
+                family = binomial, data = largo)
+tablas$Cuarta_esquina_coef <- coef_tab(m4_1, "Cuarta esquina (binomial; n estaciones x especies)") %>% select(-Modelo, -Componente)
+lr4 <- anova(m4_0, m4_1)
+vc <- function(m) sapply(glmmTMB::VarCorr(m)$cond[-1], function(v) as.numeric(v))      # varianzas de sp: intercepto y pendientes
+v0 <- vc(m4_0); v1 <- vc(m4_1)
+tablas$Cuarta_esquina_resumen <- data.frame(
+  Cantidad = c("LRT conjunto de las 10 interacciones rasgo x ambiente: Chi2", "gl", "p",
+               "Varianza entre especies de la respuesta a la ALTITUD explicada por rasgos (%)",
+               "Varianza entre especies de la respuesta al SISTEMA (léntico) explicada por rasgos (%)",
+               "Varianza entre especies de la respuesta a la CONDUCTIVIDAD explicada por rasgos (%)",
+               "N especies", "N estaciones", "Convergencia (Hessiana definida positiva)"),
+  Valor = c(lr4$Chisq[2], lr4$`Chi Df`[2], lr4$`Pr(>Chisq)`[2], 100 * (1 - v1[2] / v0[2]), 100 * (1 - v1[3] / v0[3]), 100 * (1 - v1[4] / v0[4]),
+            length(sp_mod), nrow(est), as.numeric(m4_1$sdr$pdHess)))
+
+# --- 7.2 Correlaciones residuales en lóticos: sin y con control del esfuerzo -----------
+# (Los modelos de variables latentes de rango reducido con binomial negativa no convergen con
+#  19 especies, muchas de ellas raras; se usa un diagnóstico más simple y estable.)
+# Para cada especie (>= 8 estaciones lóticas) se ajusta un GLM binomial negativo con el ambiente,
+# sin y con offset log(n.º de visitas positivas sumadas). Se correlacionan entre especies los
+# residuos cuantílicos aleatorizados (Dunn-Smyth). Si las correlaciones positivas se deben a un
+# factor común de esfuerzo/abundancia, deben reducirse al introducir el offset y el eje principal
+# de los residuos debe correlacionar con el número de visitas.
+sp_lot <- especies[colSums(Ypa[lot, ]) >= 8]
+dlot <- est_z[lot, ]
+rownames(dlot) <- dlot$S_station
+
+res_dunn <- function(y, mu, theta) {
+  a <- pnbinom(y - 1, size = theta, mu = mu)
+  b <- pnbinom(y, size = theta, mu = mu)
+  qnorm(pmin(pmax(runif(length(y), a, b), 1e-6), 1 - 1e-6))
+}
+
+resid_mat <- function(con_offset) {
+  set.seed(2026)
+  sapply(sp_lot, function(s) {
+    d <- cbind(dlot, N = Y[lot, s])
+    f <- if (con_offset) {
+      N ~ alt_z + tw_z + ec_z + amb_z + offset(lpos)
+    } else {
+      N ~ alt_z + tw_z + ec_z + amb_z
+    }
+    m <- glmmTMB(f, family = nbinom2, data = d)
+    res_dunn(d$N, predict(m, newdata = d, type = "response"), glmmTMB::sigma(m))
+  })
+}
+resumen_res <- function(R, nombre) {
+  C <- cor(R); r <- C[upper.tri(C)]; pc1 <- prcomp(R, scale. = TRUE)
+  data.frame(Modelo = nombre, Especies = ncol(R), Pares = length(r), r_media = mean(r), r_mediana = median(r),
+             Pares_r_positiva_pct = 100 * mean(r > 0), Pares_r_mayor_03_pct = 100 * mean(r >= 0.3), Pares_r_menor_m03_pct = 100 * mean(r <= -0.3),
+             Varianza_eje_1_pct = 100 * pc1$sdev[1]^2 / sum(pc1$sdev^2),
+             cor_eje_1_vs_log_visitas = abs(cor(pc1$x[, 1], dlot$lpos)), cor_eje_1_vs_log_abundancia = abs(cor(pc1$x[, 1], log(rowSums(Y[lot, ])))))
+}
+R_a <- resid_mat(FALSE); R_b <- resid_mat(TRUE)
+tablas$Correlacion_residual_esfuerzo <- bind_rows(resumen_res(R_a, "A: ambiente (sin esfuerzo)"), resumen_res(R_b, "B: ambiente + offset log(visitas)"))
+
+# PART 8 ----
+# ==============================================================================
+# 8. ESPACIO: PARTICIÓN DE VARIANZA CORREGIDA Y ROBUSTEZ DE LA CENTRALIDAD -----
+# ==============================================================================
+# Problemas del manuscrito que aquí se corrigen o se ponen a prueba:
+#  - dbMEM sobre latitud/longitud en grados (lóticos) o sobre una distancia que ya incluye
+#    la altitud x10 (lénticos y red completa): el "espacio" queda confundido con el ambiente.
+#  - se usan todos los MEM (o los n/3 primeros) sin selección.
+#  - la centralidad "stepping-stone" depende de un factor de altitud (10) y de un umbral arbitrarios.
+
+message("[8] Partición de varianza y centralidad...")
+suppressPackageStartupMessages({library(adespatial); library(igraph)})
+
+env_vars <- c("Altitude", "T_wat", "EC", "Amb_q")
+dist_topo <- function(d, factor_alt = 10) {              # km "equivalentes"; factor_alt = 0 -> distancia horizontal
+  dh <- as.matrix(dist(d[, c("UTM_X", "UTM_Y")])); dz <- abs(outer(d$Altitude, d$Altitude, "-"))
+  m <- sqrt(dh^2 + (dz * factor_alt)^2) / 1000; dimnames(m) <- list(d$S_station, d$S_station); m
+}
+sel_adelante <- function(y, X, nperm = 999) {            # selección hacia delante con doble criterio (Blanchet et al. 2008)
+  X <- as.data.frame(X); if (ncol(X) == 0) return(X)
+  glob <- vegan::rda(y ~ ., data = X); p_glob <- vegan::anova.cca(glob, permutations = nperm)$`Pr(>F)`[1]
+  if (p_glob > 0.05) return(X[, 0, drop = FALSE])
+  if (ncol(X) == 1) return(X)
+  fs <- tryCatch(forward.sel(y, X, adjR2thresh = vegan::RsquareAdj(glob)$adj.r.squared, nperm = nperm, verbose = FALSE), error = function(e) NULL)
+  if (is.null(fs)) X[, 0, drop = FALSE] else X[, fs$variables, drop = FALSE]
+}
+p_fraccion <- function(y, X, Z = NULL, nperm = 999) {    # test de la fracción pura de X dado Z
+  if (ncol(X) == 0) return(NA_real_)
+  m <- if (is.null(Z) || ncol(Z) == 0) vegan::rda(y, X) else vegan::rda(y, X, Z)
+  vegan::anova.cca(m, permutations = nperm)$`Pr(>F)`[1]
+}
+
+particion <- function(idx, nombre, grupo = NULL, ms_grados = FALSE) {
+  d <- est[idx, ]; ok <- complete.cases(d[, c(env_vars, "UTM_X", "UTM_Y")]); d <- d[ok, ]
+  y <- vegan::decostand(Y[idx, ][ok, ], "hellinger"); y <- y[, colSums(y) > 0]
+  env_ms <- as.data.frame(scale(d[, env_vars]))                                  # como en el manuscrito (EC sin transformar)
+  env <- as.data.frame(scale(transform(d[, env_vars], EC = log10(EC))))          # EC en log10
+  G <- if (!is.null(grupo)) data.frame(g = as.integer(grupo[idx][ok])) else NULL
+  # (a) como en el manuscrito: lóticos = dbMEM sobre lat/lon en grados, todos los MEM;
+  #     lénticos y red completa = distancia con altitud x10, n/3 primeros MEM
+  if (ms_grados) { mem_ms <- as.data.frame(dbmem(d[, c("Lat", "Lon")], silent = TRUE)); etq_ms <- "Manuscrito: dbMEM sobre grados, todos los MEM" }
+  else { mem_ms <- as.data.frame(dbmem(as.dist(dist_topo(d, 10)), silent = TRUE)); mem_ms <- mem_ms[, seq_len(min(ncol(mem_ms), floor(nrow(d) / 3))), drop = FALSE]
+  etq_ms <- "Manuscrito: distancia con altitud x10, n/3 primeros MEM" }
+  # (b) corregido: distancia horizontal UTM, MEM y ambiente con selección hacia delante
+  mem_h <- as.data.frame(dbmem(d[, c("UTM_X", "UTM_Y")], silent = TRUE))
+  set.seed(2026); mem_sel <- sel_adelante(y, mem_h); env_sel <- sel_adelante(y, env)
+  fila <- function(E, S, enfoque) {
+    if (ncol(S) == 0 || ncol(E) == 0) return(data.frame(Analisis = nombre, Enfoque = enfoque, n = nrow(d), N_MEM = ncol(S), N_env = ncol(E)))
+    vp <- if (is.null(G)) vegan::varpart(y, E, S) else vegan::varpart(y, E, G, S)
+    fr <- vp$part$indfract$Adj.R.square
+    set.seed(2026)
+    if (is.null(G)) data.frame(Analisis = nombre, Enfoque = enfoque, n = nrow(d), N_MEM = ncol(S), N_env = ncol(E), Variables_env = paste(names(E), collapse = "+"),
+                               Ambiente_puro = fr[1], Compartido_amb_espacio = fr[2], Espacio_puro = fr[3], Residual = fr[4],
+                               p_ambiente_puro = p_fraccion(y, E, S), p_espacio_puro = p_fraccion(y, S, E))
+    else data.frame(Analisis = nombre, Enfoque = enfoque, n = nrow(d), N_MEM = ncol(S), N_env = ncol(E), Variables_env = paste(names(E), collapse = "+"),
+                    Ambiente_puro = fr[1], Grupo_puro = fr[2], Espacio_puro = fr[3], Compartido_amb_grupo = fr[4], Compartido_grupo_espacio = fr[5],
+                    Compartido_amb_espacio = fr[6], Compartido_los_tres = fr[7], Residual = fr[8],
+                    p_ambiente_puro = p_fraccion(y, E, cbind(G, S)), p_grupo_puro = p_fraccion(y, G, cbind(E, S)), p_espacio_puro = p_fraccion(y, S, cbind(E, G)))
+  }
+  bind_rows(fila(env_ms, mem_ms, etq_ms),
+            fila(env_sel, mem_sel, "Corregido: distancia horizontal UTM, selección hacia delante"))
+}
+tablas$Varpart <- bind_rows(
+  particion(lot, "Lóticos", ms_grados = TRUE),
+  particion(len, "Lénticos (grupo = natural/artificial)", grupo = est$Clase == 3),
+  particion(lot | len, "Todas (grupo = lótico/léntico)", grupo = est$Sistema == "Lentico"))
+
+# --- 8.2 Centralidad de intermediación: sensibilidad al factor de altitud y al umbral ---
+centralidad <- function(d, factor_alt = 10, umbral = NULL) {
+  m <- dist_topo(d, factor_alt)
+  if (is.null(umbral)) umbral <- max(vegan::spantree(as.dist(m))$dist)     # umbral del manuscrito: arista máxima del MST
+  a <- m; a[a > umbral] <- 0; diag(a) <- 0
+  g <- graph_from_adjacency_matrix(a, mode = "undirected", weighted = TRUE)
+  list(bet = betweenness(g, normalized = TRUE), enlaces = gsize(g), umbral = umbral, componentes = components(g)$no)
+}
+perm_estrat <- function(v, g, estrato, nperm = 9999) {                     # permuta etiquetas dentro de cada cuenca
+  obs <- mean(v[g]) - mean(v[!g])
+  sim <- replicate(nperm, { gp <- ave(as.integer(g), estrato, FUN = function(x) x[sample.int(length(x))]) == 1; mean(v[gp]) - mean(v[!gp]) })
+  (sum(abs(sim) >= abs(obs)) + 1) / (nperm + 1)
+}
+sens_central <- function(idx, g, etiquetas, nombre) {
+  d <- est[idx, ]; g <- g[idx]; ref <- centralidad(d, 10)$bet
+  escen <- list(c(0, NA), c(1, NA), c(5, NA), c(10, NA), c(20, NA), c(10, 5), c(10, 10))
+  set.seed(2026)
+  bind_rows(lapply(escen, function(e) {
+    cc <- centralidad(d, e[1], if (is.na(e[2])) NULL else e[2]); v <- cc$bet
+    data.frame(Red = nombre, Factor_altitud = e[1], Umbral_km = round(cc$umbral, 2), Tipo_umbral = ifelse(is.na(e[2]), "MST (manuscrito)", "fijo"),
+               Enlaces = cc$enlaces, Componentes = cc$componentes,
+               Media_A = mean(v[g]), Media_B = mean(v[!g]), Grupo_A = etiquetas[1], Grupo_B = etiquetas[2],
+               p_Mann_Whitney = suppressWarnings(wilcox.test(v[g], v[!g])$p.value),
+               p_permutacion_dentro_de_cuenca = perm_estrat(v, g, d$R_basin),
+               rho_con_escenario_manuscrito = suppressWarnings(cor(v, ref, method = "spearman")))
+  }))
+}
+tablas$Centralidad_sensibilidad <- bind_rows(
+  sens_central(len, est$Clase == 3, c("Artificial (III)", "Natural (II)"), "Solo lénticos"),
+  sens_central(lot | len, est$Sistema == "Lotico", c("Lótico", "Léntico"), "Todas las estaciones"))
+
+# ¿Mide la centralidad algo más que la posición geométrica de la estación en la nube de puntos?
+cl <- centralidad(est[len, ], 10)$bet; dl <- est[len, ]
+dens <- rowSums(dist_topo(dl, 10) <= centralidad(dl, 10)$umbral) - 1
+tablas$Centralidad_geometria <- data.frame(
+  Cantidad = c("rho centralidad vs n.º de vecinas dentro del umbral (lénticos)", "N.º medio de vecinas: naturales", "N.º medio de vecinas: artificiales",
+               "Estaciones con centralidad > 0,15", "De ellas, en Fardes"),
+  Valor = c(cor(cl, dens, method = "spearman"), mean(dens[dl$Clase == 2]), mean(dens[dl$Clase == 3]), sum(cl > 0.15), sum(cl > 0.15 & dl$R_basin == "Fardes")))
+
+# PART 9 ----
+# ==============================================================================
+# 9. DIMENSIÓN TEMPORAL: LO QUE SE PIERDE AL SUMAR LAS VISITAS -----------------
+# ==============================================================================
+# Objetivo nuevo: ¿cuánta diversidad regional es recambio TEMPORAL dentro de cada estación
+# y cuánta es recambio ESPACIAL? ¿Son los lénticos (sobre todo los artificiales) más
+# inestables en el tiempo que los lóticos?
+
+message("[9] Dimensión temporal...")
+
+vpos <- vis13 %>% filter(Larvae == 1) %>% arrange(S_station, Date)
+Yv <- as.matrix(vpos[, especies]); rownames(Yv) <- paste(vpos$S_station, vpos$Date, seq_len(nrow(vpos)), sep = "_")
+
+# --- 9.1 Partición aditiva jerárquica de la riqueza: visita < estación < cuenca < región
+set.seed(2026)
+adi <- function(sis) {
+  i <- vpos$Sistema == sis; y <- Yv[i, colSums(Yv[i, ]) > 0]
+  x <- data.frame(visita = factor(seq_len(sum(i))), estacion = factor(vpos$S_station[i]), cuenca = droplevels(vpos$R_basin[i]), region = factor("SN"))
+  a <- vegan::adipart(y, x, index = "richness", weights = "unif", nsimul = 499)
+  o <- a$statistic; gam <- o["gamma"]
+  data.frame(Sistema = sis, Visitas = sum(i), Estaciones = nlevels(x$estacion), Gamma = gam,
+             Componente = c("alfa por visita", "beta temporal (entre visitas de una estación)", "beta espacial (entre estaciones de una cuenca)", "beta entre cuencas"),
+             Especies = c(o["alpha.1"], o["beta.1"], o["beta.2"], o["beta.3"]),
+             Porcentaje_de_gamma = 100 * c(o["alpha.1"], o["beta.1"], o["beta.2"], o["beta.3"]) / gam,
+             SES_frente_a_nulo = unname(a$oecosimu$z)[c(1, 5, 6, 7)],      # orden: alpha.1-3, gamma, beta.1-3
+             p = unname(a$oecosimu$pval)[c(1, 5, 6, 7)], row.names = NULL)
+}
+tablas$Particion_aditiva_temporal <- bind_rows(adi("Lotico"), adi("Lentico"))
+
+# --- 9.2 Recambio temporal dentro de cada estación (>= 2 visitas con larvas) ------------
+temp_est <- bind_rows(lapply(split(seq_len(nrow(vpos)), vpos$S_station), function(ii) {
+  if (length(ii) < 2) return(NULL)
+  m <- (Yv[ii, , drop = FALSE] > 0) * 1; bp <- betapart::beta.pair(m)
+  data.frame(S_station = vpos$S_station[ii[1]], N_visitas_pos = length(ii), S_acumulada = sum(colSums(m) > 0), S_media_visita = mean(rowSums(m)),
+             Sorensen_temporal = mean(bp$beta.sor), Recambio_temporal = mean(bp$beta.sim), Anidamiento_temporal = mean(bp$beta.sne),
+             Bray_temporal = mean(vegan::vegdist(Yv[ii, , drop = FALSE])))
+})) %>% left_join(d13[, c("S_station", "R_basin", "Sistema", "Clase_f", "Altitude", "alt_km")], by = "S_station")
+tablas$Recambio_temporal_por_clase <- temp_est %>% group_by(Clase_f) %>%
+  summarise(n = n(), Visitas_medias = mean(N_visitas_pos), S_media_por_visita = mean(S_media_visita), S_acumulada = mean(S_acumulada),
+            Fraccion_vista_en_una_visita = mean(S_media_visita / S_acumulada),
+            Sorensen_temporal = sprintf("%.3f ± %.3f", mean(Sorensen_temporal), sd(Sorensen_temporal)),
+            Recambio = mean(Recambio_temporal), Anidamiento = mean(Anidamiento_temporal), Bray_temporal = mean(Bray_temporal), .groups = "drop")
+# modelo: disimilitud temporal ~ clase + altitud + n.º de visitas (regresión beta, cuenca aleatoria)
+te <- temp_est %>% mutate(ybeta = (Sorensen_temporal * (n() - 1) + 0.5) / n())      # compresión de Smithson-Verkuilen para 0 y 1
+m_temp <- glmmTMB(ybeta ~ Clase_f + alt_km + N_visitas_pos + (1 | R_basin), family = beta_family(), data = te)
+m_temp0 <- update(m_temp, . ~ . - Clase_f)
+tablas$Recambio_temporal_modelo <- bind_rows(coef_tab(m_temp, "Sørensen temporal (regresión beta)") %>% filter(Componente == "cond"),
+                                             data.frame(Modelo = "LRT efecto de la clase de hábitat (2 gl)", Componente = "cond", Termino = "Clase_f", Estimador = NA, EE = NA,
+                                                        z = anova(m_temp0, m_temp)$Chisq[2], p = anova(m_temp0, m_temp)$`Pr(>Chisq)`[2]))
+
+# --- 9.3 Estacionalidad de la composición dentro de estación (PERMANOVA con estratos) ---
+set.seed(2026)
+perm_temp <- function(sis) {
+  i <- vpos$Sistema == sis & vpos$S_station %in% temp_est$S_station
+  d <- vpos[i, ]; d$Anio <- factor(d$Year)
+  a <- vegan::adonis2(vegan::vegdist(Yv[i, ]) ~ Estacion_anio + Anio, data = d, by = "margin",
+                      permutations = permute::how(nperm = 999, blocks = factor(d$S_station)))
+  ae <- vegan::adonis2(vegan::vegdist(Yv[i, ]) ~ S_station, data = d, permutations = 999)
+  data.frame(Sistema = sis, Visitas = sum(i), Termino = c("Estación del año (dentro de estación)", "Año (dentro de estación)", "Identidad de la estación de muestreo"),
+             R2 = c(a$R2[1:2], ae$R2[1]), F = c(a$F[1:2], ae$F[1]), p = c(a$`Pr(>F)`[1:2], ae$`Pr(>F)`[1]))
+}
+tablas$Permanova_temporal <- bind_rows(perm_temp("Lotico"), perm_temp("Lentico"))
+
+# --- 9.4 Estacionalidad de la abundancia larvaria por visita (incluye visitas sin larvas) --
+m_ab <- glmmTMB(N_vis ~ Estacion_anio * Sistema + alt_km + (1 | S_station), family = nbinom2, data = vis13)
+m_ab0 <- update(m_ab, . ~ . - Estacion_anio:Sistema)
+tablas$Abundancia_estacional <- bind_rows(coef_tab(m_ab, "Larvas por visita (NB)") %>% filter(Componente == "cond"),
+                                          data.frame(Modelo = "LRT interacción estación del año x sistema (2 gl)", Componente = "cond", Termino = "", Estimador = NA, EE = NA,
+                                                     z = anova(m_ab0, m_ab)$Chisq[2], p = anova(m_ab0, m_ab)$`Pr(>Chisq)`[2]))
+
+# PART 10 ----
+# ==============================================================================
+# 10. COMPLETITUD DEL INVENTARIO POR INCIDENCIA Y PRIORIZACIÓN POR COMPLEMENTARIEDAD
+# ==============================================================================
+# (10.1) El manuscrito usa iNEXT por abundancia (individuos), pero las larvas están agregadas
+#        por estación. Aquí la unidad de muestreo es la estación (datos de incidencia).
+# (10.2) Conjunto mínimo de estaciones que representa todas las especies (algoritmo voraz).
+
+message("[10] Cobertura por incidencia y complementariedad...")
+suppressPackageStartupMessages(library(iNEXT))
+
+inc <- function(i) { m <- Ypa[i, , drop = FALSE]; f <- colSums(m); c(nrow(m), sort(f[f > 0], decreasing = TRUE)) }
+grupos <- c(setNames(lapply(cuencas, function(cu) lot & est$R_basin == cu), paste("Lótico", cuencas)),
+            setNames(lapply(cuencas, function(cu) len & est$R_basin == cu), paste("Léntico", cuencas)),
+            list(`Clase I (lótico)` = est$Clase == 1, `Clase II (léntico natural)` = est$Clase == 2, `Clase III (léntico artificial)` = est$Clase == 3,
+                 `Todas (I-III)` = rep(TRUE, nrow(est))))
+set.seed(2026)
+tablas$Inventario_incidencia <- bind_rows(lapply(names(grupos), function(g) {
+  x <- inc(grupos[[g]]); f <- x[-1]; Tn <- x[1]
+  ch <- tryCatch(ChaoRichness(x, datatype = "incidence_freq"), error = function(e) NULL)
+  Q1 <- sum(f == 1); Q2 <- sum(f == 2); U <- sum(f)
+  SC <- if (Q1 == 0) 1 else 1 - (Q1 / U) * ((Tn - 1) * Q1 / ((Tn - 1) * Q1 + 2 * max(Q2, 1e-9)))     # cobertura de muestra (Chao & Jost 2012)
+  data.frame(Grupo = g, Estaciones = Tn, S_obs = length(f), Especies_en_1_estacion = Q1, Especies_en_2_estaciones = Q2, Cobertura = SC,
+             Chao2 = if (is.null(ch)) NA else ch$Estimator, EE = if (is.null(ch)) NA else ch$Est_s.e., IC95_inf = if (is.null(ch)) NA else ch$`95% Lower`,
+             IC95_sup = if (is.null(ch)) NA else ch$`95% Upper`, Inventario_pct = if (is.null(ch)) NA else 100 * length(f) / ch$Estimator)
+}))
+# Diversidad gamma de las tres clases a igual cobertura (q = 0, 1, 2)
+set.seed(2026)
+lst <- lapply(grupos[c("Clase I (lótico)", "Clase II (léntico natural)", "Clase III (léntico artificial)")], inc)
+cmin <- min(tablas$Inventario_incidencia$Cobertura[match(names(lst), tablas$Inventario_incidencia$Grupo)])
+eD <- estimateD(lst, q = c(0, 1, 2), datatype = "incidence_freq", base = "coverage", level = cmin, nboot = 200)
+tablas$Gamma_clases_igual_cobertura <- eD %>% transmute(Clase = Assemblage, Orden_q = Order.q, Cobertura = SC, Estaciones_equivalentes = t,
+                                                        Metodo = Method, Diversidad = qD, IC95_inf = qD.LCL, IC95_sup = qD.UCL)
+
+# --- 10.2 Complementariedad ---------------------------------------------------------------
+voraz <- function(m, veces = 1) {
+  falta <- pmin(colSums(m), veces); sel <- character(0); cub <- setNames(rep(0, ncol(m)), colnames(m))
+  while (any(cub < falta)) {
+    gan <- (m[setdiff(rownames(m), sel), , drop = FALSE] %*% (cub < falta))[, 1]
+    mejor <- names(gan)[which.max(gan + 1e-6 * rowSums(m[names(gan), , drop = FALSE]))]
+    sel <- c(sel, mejor); cub <- cub + m[mejor, ]
+  }
+  sel
+}
+m_all <- Ypa[, colSums(Ypa) > 0]
+sel1 <- voraz(m_all, 1); sel2 <- voraz(m_all, 2)
+tablas$Complementariedad_estaciones <- est[sel1, c("S_station", "Place", "R_basin", "Clase_f", "Altitude", "S")] %>%
+  mutate(Orden = seq_along(sel1), Especies_acumuladas = sapply(seq_along(sel1), function(k) sum(colSums(m_all[sel1[1:k], , drop = FALSE]) > 0))) %>%
+  select(Orden, everything())
+res_comp <- function(sel, nom) as.data.frame(table(Clase = est[sel, "Clase_f"])) %>% mutate(Objetivo = nom, Total_estaciones = length(sel)) %>% rename(Estaciones = Freq)
+tablas$Complementariedad_resumen <- bind_rows(res_comp(sel1, "Cada especie en >= 1 estación"), res_comp(sel2, "Cada especie en >= 2 estaciones (si existe)"))
+tablas$Gamma_y_exclusivas_por_clase <- bind_rows(lapply(levels(est$Clase_f), function(cl) {
+  dentro <- colSums(Ypa[est$Clase_f == cl, ]) > 0; fuera <- colSums(Ypa[est$Clase_f != cl, ]) > 0
+  data.frame(Clase = cl, Estaciones = sum(est$Clase_f == cl), Gamma = sum(dentro), Especies_exclusivas = sum(dentro & !fuera),
+             Cuales = paste(names(dentro)[dentro & !fuera], collapse = ", "))
+}))
+
+# PART 11-14 ----
+
+# PART 15 ----
+# ==============================================================================
+# 15. ÍNDICES FUNCIONALES MULTIDIMENSIONALES (FRic, FEve, FDis) -------------------
+# ==============================================================================
+# Sustituye a mFD::alpha.fd.multidim (paquete no disponible): distancias de Gower entre las especies de cada sistema
+# (gremio nominal; voltinismo, afinidad térmica y dispersión ordinales), PCoA (ape::pcoa) y los tres primeros ejes.
+#   FRic = volumen de la envolvente convexa de las especies de la estación / volumen de la de todas las especies del sistema
+#   FEve = regularidad de las ramas del árbol de expansión mínima ponderadas por abundancia (Villéger et al. 2008)
+#   FDis = distancia media ponderada al centroide ponderado, dividida por la mitad de la distancia máxima entre especies
+# Solo para estaciones con al menos cuatro especies funcionalmente distintas, como en el manuscrito.
+# Comprobación: con las estaciones lóticas reproduce FRic y FDis de la tabla enviada (0,22 ± 0,15 y 0,48 ± 0,14; n = 47).
+message("[15] Índices funcionales multidimensionales...")
+multidim <- function(sub, especies, rasgos) {
+  M <- as.matrix(sub[, especies]); M <- M[, colSums(M) > 0, drop = FALSE]
+  tr <- rasgos[colnames(M), c("Gremio", "Voltinismo", "Termica", "Dispersion")]
+  tr$Gremio <- factor(tr$Gremio)
+  tr$Voltinismo <- factor(tr$Voltinismo, levels = c("Semivoltine", "Univoltine", "Multivoltine"), ordered = TRUE)
+  tr$Termica <- factor(tr$Termica, levels = c("Cold_stenothermal", "Mesothermal", "Eurythermal", "Thermophilic"), ordered = TRUE)
+  tr$Dispersion <- factor(tr$Dispersion, levels = c("Low", "Medium", "High"), ordered = TRUE)
+  d <- FD::gowdis(tr, ord = "classic")
+  pc <- ape::pcoa(d); co <- pc$vectors[, 1:3, drop = FALSE]
+  volpool <- geometry::convhulln(co, "FA")$vol; dmax <- max(dist(co))
+  ent <- apply(tr, 1, paste, collapse = "_")
+  res <- data.frame(S_station = rownames(M), n_ent = NA, FRic = NA_real_, FEve = NA_real_, FDis = NA_real_)
+  for (i in seq_len(nrow(M))) {
+    sp <- colnames(M)[M[i, ] > 0]; res$n_ent[i] <- length(unique(ent[sp]))
+    if (res$n_ent[i] < 4) next
+    w <- M[i, sp] / sum(M[i, sp]); X <- co[sp, , drop = FALSE]
+    res$FRic[i] <- tryCatch(geometry::convhulln(X, "FA")$vol / volpool, error = function(e) NA_real_)
+    dd <- as.matrix(dist(X)); ms <- ape::mst(dd); S <- length(sp); ij <- which(ms == 1 & upper.tri(ms), arr.ind = TRUE)
+    EW <- dd[ij] / (w[ij[, 1]] + w[ij[, 2]]); PEW <- EW / sum(EW)
+    res$FEve[i] <- (sum(pmin(PEW, 1 / (S - 1))) - 1 / (S - 1)) / (1 - 1 / (S - 1))
+    cen <- colSums(X * w); res$FDis[i] <- sum(w * sqrt(rowSums(sweep(X, 2, cen)^2))) / (dmax / 2)
+  }
+  res
+}
+fmt_md <- function(x) sprintf("%.2f ± %.2f", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+tab_md <- function(r, sub, sysname) {
+  r$R_basin <- sub$R_basin; r$Alt <- sub$Altitude; r$Clase <- sub$Clase
+  g <- c(as.list(split(r, factor(r$R_basin, levels = c("Andarax", "Adra", "Guadalfeo", "Genil", "Fardes")))), list(`All catchments` = r))
+  if (sysname == "Lentic") g <- c(g, list(`Natural (II)` = r[r$Clase == 2, ], `Artificial (III)` = r[r$Clase == 3, ]))
+  out <- do.call(rbind, lapply(names(g), function(k) data.frame(System = sysname, Group = k, n = as.character(sum(!is.na(g[[k]]$FRic))), FRic = fmt_md(g[[k]]$FRic), FEve = fmt_md(g[[k]]$FEve), FDis = fmt_md(g[[k]]$FDis))))
+  ok <- r[!is.na(r$FRic), ]
+  kw <- sapply(c("FRic", "FEve", "FDis"), function(v) { k <- kruskal.test(ok[[v]] ~ factor(ok$R_basin)); sprintf("%.2f (%.3f)", k$statistic, k$p.value) })
+  rh <- sapply(c("FRic", "FEve", "FDis"), function(v) { k <- suppressWarnings(cor.test(ok[[v]], ok$Alt, method = "spearman")); sprintf("%.3f (%s)", k$estimate, ifelse(k$p.value < 0.001, "<0.001", sprintf("%.3f", k$p.value))) })
+  out <- rbind(out, data.frame(System = sysname, Group = "Kruskal-Wallis chi2 (p)", n = "", FRic = kw[1], FEve = kw[2], FDis = kw[3]),
+               data.frame(System = sysname, Group = "Spearman rho with elevation (p)", n = "", FRic = rh[1], FEve = rh[2], FDis = rh[3]))
+  if (sysname == "Lentic") { mwp <- sapply(c("FRic", "FEve", "FDis"), function(v) sprintf("%.3f", wilcox.test(ok[[v]] ~ ok$Clase, exact = FALSE)$p.value))
+  out <- rbind(out, data.frame(System = sysname, Group = "Natural vs artificial, Mann-Whitney p", n = "", FRic = mwp[1], FEve = mwp[2], FDis = mwp[3])) }
+  rownames(out) <- NULL; out
+}
+lo_md <- est[est$Sistema == "Lotico", ]; le_md <- est[est$Sistema != "Lotico", ]
+R1$multidim <- rbind(tab_md(multidim(lo_md, especies, rasgos), lo_md, "Lotic"), tab_md(multidim(le_md, especies, rasgos), le_md, "Lentic"))
+cat("\n#### 15 FRic, FEve, FDis\n"); print(R1$multidim, right = FALSE, row.names = FALSE)
+
+# PART 16 ----
+# ==============================================================================
+# 16. FIGURAS DEL MANUSCRITO REVISADO Y DEL MATERIAL SUPLEMENTARIO -----------------
+# ==============================================================================
+# Requiere los objetos de S00-S15 (est, Y, tablas, R1, pred_hurdle, d13, ver, t_ver, dist_topo...).
+# Cada figura lleva encima un bloque "# Methods:" que resume cómo se ha obtenido.
+message("[16] Figuras...")
+suppressPackageStartupMessages({library(dplyr); library(tidyr); library(ggplot2); library(patchwork); library(vegan); library(ggrepel); library(igraph)})
+col_sis <- c(Lotico = "#0072B2", Lentico = "#D55E00"); lab_sis <- c(Lotico = "Lotic (Class I)", Lentico = "Lentic (Classes II + III)")
+col_or <- c(`2` = "#8C3B00", `3` = "#F0A070")
+col_cu <- c(Andarax = "#E69F00", Adra = "#CC79A7", Guadalfeo = "#009E73", Genil = "#56B4E9", Fardes = "#000000")
+tema <- theme_classic(base_size = 9) +
+  theme(axis.text = element_text(size = 7, colour = "black"), axis.title = element_text(size = 9), legend.text = element_text(size = 8),
+        legend.title = element_blank(), plot.title = element_text(size = 9, face = "plain", hjust = 0), plot.tag = element_text(size = 10, face = "bold"),
+        legend.key.size = unit(0.35, "cm"), legend.background = element_blank(), strip.background = element_blank(), strip.text = element_text(size = 9, hjust = 0))
+guardar <- function(g, nombre, w = 6, h = 3) { ggsave(file.path(dir_out, nombre), g, width = w, height = h, dpi = 400, bg = "white"); graphics.off() }
+lot <- est$Clase == 1; len <- est$Clase %in% 2:3
+epi_abbr <- c(Calvir = "C. virgo", Calhae = "C. haemorrhoidalis", Boyire = "B. irene", Ortcoe = "O. coerulescens", Ortchy = "O. chrysostigma", Onyunc = "O. uncatus", Ortbru = "O. brunneum", Pyrnym = "P. nymphula", Iscgra = "I. graellsii",
+              Corbol = "C. boltonii", Libdep = "L. depressa", Anaimp = "A. imperator", Symstr = "S. striolatum", Croery = "C. erythraea", Chavir = "C. viridis")
+
+# ---------------- Figure 2: occupancy, richness and summer water temperature along elevation
+pa <- ggplot(pred_hurdle, aes(alt_km * 1000, P_ocupada, colour = Sistema)) +
+  geom_jitter(data = d13, aes(Altitude, Ocupada), height = 0.03, width = 0, size = 0.9, alpha = 0.35, shape = 16, show.legend = FALSE) + geom_line(linewidth = 0.9) +
+  scale_colour_manual(values = col_sis, labels = lab_sis) + scale_y_continuous(breaks = seq(0, 1, 0.25), limits = c(-0.05, 1.05)) +
+  labs(x = "Elevation (m a.s.l.)", y = "Probability that larvae occur", title = "Occupancy falls upslope", tag = "A") + tema
+pb <- ggplot(pred_hurdle, aes(alt_km * 1000, S_esperada, colour = Sistema)) +
+  geom_point(data = d13, aes(Altitude, S), size = 0.9, alpha = 0.3, shape = 16) + geom_line(linewidth = 0.9) + scale_colour_manual(values = col_sis, guide = "none") +
+  labs(x = "Elevation (m a.s.l.)", y = "Species per station (zeros included)", title = "Lentic richness holds longer", tag = "B") + tema
+nd_t <- expand.grid(alt_c = seq(-1.3, 1.6, 0.05), Sistema = levels(ver$Sistema), S_station = NA)
+nd_t$T_wat <- predict(t_ver, nd_t, re.form = NA); nd_t$Altitude <- (nd_t$alt_c + 1.5) * 1000
+rg <- ver %>% group_by(Sistema) %>% summarise(lo = min(Altitude), hi = max(Altitude)); nd_t <- nd_t %>% left_join(rg, by = "Sistema") %>% filter(Altitude >= lo, Altitude <= hi)
+pc <- ggplot(ver, aes(Altitude, T_wat, colour = Sistema)) + geom_point(size = 0.9, alpha = 0.35, shape = 16) + geom_line(data = nd_t, linewidth = 0.9) +
+  scale_colour_manual(values = col_sis, guide = "none") + labs(x = "Elevation (m a.s.l.)", y = "Summer water temperature (°C)", title = "Lentic waters are warmer", tag = "C") + tema
+# Methods: Fig2_elevation.png
+# 1. All 244 Class I-III stations surveyed, with and without larvae; visits of a station pooled.
+# 2. Lines in A and B: hurdle model of richness (binomial part for stations without larvae, zero-truncated negative binomial for richness), with elevation (linear and quadratic) x system, log number of visits and catchment as random intercept; predictions for four visits.
+# 3. Points in A: stations with (1) or without (0) larvae, jittered vertically; points in B: species recorded per station.
+# 4. Panel C: summer visits only, one point per visit; lines are fixed-effect predictions of a linear mixed model of water temperature on elevation x system with station as random intercept.
+guardar(pa + pb + pc + guide_area() + plot_layout(ncol = 2, guides = "collect"), "Fig2_elevation.png", h = 5.2)
+
+# ---------------- Figure 3: natural against artificial lentic water bodies
+fl <- R1$fd %>% filter(System == "len") %>% mutate(Or = factor(Clase, levels = 2:3))
+nlab <- setNames(sprintf("%s\n(n = %d)", c("Natural", "Artificial"), as.integer(table(fl$Or))), levels(fl$Or))
+caja <- function(v, yl, tit, tg) ggplot(fl, aes(Or, .data[[v]], colour = Or, fill = Or)) +
+  geom_boxplot(width = 0.5, outlier.shape = NA, alpha = 0.25, linewidth = 0.4) + geom_jitter(width = 0.12, height = 0, size = 1, alpha = 0.7, shape = 16) +
+  scale_colour_manual(values = col_or, guide = "none") + scale_fill_manual(values = col_or, guide = "none") + scale_x_discrete(labels = nlab) + labs(x = NULL, y = yl, title = tit, tag = tg) + tema
+# Methods: Fig3_natural_artificial.png
+# 1. The 62 lentic stations with larvae, split into natural (Class II) and artificial (Class III) water bodies.
+# 2. Richness is the number of species pooled over the positive visits of a station.
+# 3. Completeness is observed richness as a percentage of the station's species pool (observed + probabilistic dark diversity, hypergeometric method).
+# 4. Functional redundancy is 1 - FD(q = 0)/S, with FD the functional Hill number at the mean trait distance.
+# 5. Boxes show median and quartiles, whiskers 1.5 x IQR; every station is drawn as a point.
+guardar(caja("S", "Species per station", "More species", "A") + caja("Completitud_pct", "Community completeness (%)", "Higher completeness", "B") +
+          caja("Red", "Functional redundancy (%)", "Higher redundancy", "C"), "Fig3_natural_artificial.png", h = 2.7)
+
+# ---------------- Figure 4: use of lotic and lentic habitats by each species
+epi_full <- c(Calvir = "Calopteryx virgo", Calhae = "Calopteryx haemorrhoidalis", Calxan = "Calopteryx xanthostoma", Symfus = "Sympecma fusca", Chavir = "Chalcolestes viridis", Lesbar = "Lestes barbarus",
+              Pyrnym = "Pyrrhosoma nymphula", Coemer = "Coenagrion mercuriale", Iscgra = "Ischnura graellsii", Enacya = "Enallagma cyathigerum", Aescya = "Aeshna cyanea", Aesmix = "Aeshna mixta", Boyire = "Boyeria irene",
+              Anaimp = "Anax imperator", Onyunc = "Onychogomphus uncatus", Corbol = "Cordulegaster boltonii", Libdep = "Libellula depressa", Ortcan = "Orthetrum cancellatum", Ortchy = "Orthetrum chrysostigma",
+              Ortbru = "Orthetrum brunneum", Ortcoe = "Orthetrum coerulescens", Symfon = "Sympetrum fonscolombii", Symsin = "Sympetrum sinaiticum", Symstr = "Sympetrum striolatum", Symmer = "Sympetrum meridionale",
+              Croery = "Crocothemis erythraea", Triann = "Trithemis annulata", Trikir = "Trithemis kirbyi", Zygtor = "Zygonyx torridus")
+cl <- tablas$CLAM_lotico_vs_lentico; cmap <- c("Especialista Lotico" = "Lotic specialist", "Especialista Lentico" = "Lentic specialist", "Generalista" = "Generalist", "Demasiado rara" = "Too rare to classify")
+d4 <- R1$especies %>% mutate(Clam = factor(cmap[cl$Clase_CLAM[match(Code, cl$Especie)]], levels = cmap), Nombre = epi_full[Code]) %>% arrange(pct_lentic, Optimum) %>% mutate(Nombre = factor(Nombre, levels = Nombre))
+col_cl <- c("Lotic specialist" = "#0072B2", "Lentic specialist" = "#D55E00", "Generalist" = "#000000", "Too rare to classify" = "grey55"); shp_cl <- c("Lotic specialist" = 16, "Lentic specialist" = 16, "Generalist" = 17, "Too rare to classify" = 1)
+p4a <- ggplot(d4, aes(pct_lentic, Nombre, colour = Clam, shape = Clam)) + geom_segment(aes(x = 0, xend = 100, yend = Nombre), colour = "grey90", linewidth = 0.3) +
+  geom_point(aes(size = Total)) + scale_colour_manual(values = col_cl) + scale_shape_manual(values = shp_cl) +
+  scale_size_continuous(trans = "log10", range = c(0.8, 3.6), breaks = c(10, 100, 1000), labels = c("10 larvae", "100", "1k")) +
+  scale_x_continuous(breaks = seq(0, 100, 25), expand = c(0.04, 0)) + labs(x = "Larvae in lentic waters (%)", y = NULL, title = "Only four generalists", tag = "A") +
+  tema + theme(axis.text.y = element_text(face = "italic", size = 7)) + guides(colour = guide_legend(order = 1, nrow = 2), shape = guide_legend(order = 1, nrow = 2), size = guide_legend(order = 2, nrow = 1))
+p4b <- ggplot(d4, aes(Optimum, Nombre, colour = Clam, shape = Clam)) + geom_segment(aes(x = 200, xend = 1850, yend = Nombre), colour = "grey90", linewidth = 0.3) + geom_point(size = 1.8) +
+  scale_colour_manual(values = col_cl, guide = "none") + scale_shape_manual(values = shp_cl, guide = "none") + scale_x_continuous(breaks = seq(500, 1500, 500)) +
+  labs(x = "Mean elevation of larvae (m a.s.l.)", y = NULL, title = "Elevation of occurrence", tag = "B") + tema + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank())
+# Methods: Fig4_shared_species.png
+# 1. The 29 species recorded at the 205 stations with larvae (143 lotic, 62 lentic); larvae pooled over visits.
+# 2. Panel A: percentage of each species' larvae found in lentic stations; point size is the total number of larvae (log scale).
+# 3. Colour and shape give the multinomial CLAM classification (supermajority 2/3, alpha = 0.005) of each species between lotic and lentic systems.
+# 4. Panel B: mean elevation of the stations where the species occurs, weighted by its larval abundance.
+# 5. Species are ordered by the percentage of larvae in lentic waters.
+guardar(p4a + p4b + plot_layout(widths = c(1.15, 1), guides = "collect") & theme(legend.position = "bottom", legend.box = "vertical", legend.spacing.y = unit(0, "cm"), legend.margin = margin(0, 0, 0, 0)), "Fig4_shared_species.png", h = 5.6)
+
+# ---------------- Figure 5: local and species contributions to beta diversity
+bdl <- bind_rows(lapply(c(Lotico = "lot", Lentico = "len"), function(nm) R1[[paste0("bd_", nm)]]), .id = "Sistema") %>% left_join(est[, c("S_station", "Altitude")], by = "S_station") %>%
+  mutate(Sistema = factor(Sistema, levels = names(col_sis)), Sig = ifelse(p <= 0.05, "Nominal p ≤ 0.05", "p > 0.05"))
+plc <- function(s, tit, tg) ggplot(filter(bdl, Sistema == s), aes(Altitude, LCBD)) + geom_smooth(method = "loess", formula = y ~ x, se = TRUE, colour = "grey30", fill = "grey80", linewidth = 0.6, linetype = "dashed") +
+  geom_point(aes(shape = Sig), colour = col_sis[s], size = 1.3, alpha = 0.75) + scale_shape_manual(values = c("Nominal p ≤ 0.05" = 17, "p > 0.05" = 1), guide = guide_legend(override.aes = list(colour = "grey25", alpha = 1))) +
+  labs(x = "Elevation (m a.s.l.)", y = "Local contribution (LCBD)", title = tit, tag = tg) + tema
+scb <- bind_rows(lapply(c(Lotico = "lot", Lentico = "len"), function(nm) { v <- R1[[paste0("scbd_", nm)]][1:10]; data.frame(Code = names(v), SCBD = as.numeric(v)) }), .id = "Sistema") %>% mutate(Nombre = epi_abbr[Code])
+psc <- function(s, tit, tg) { d <- filter(scb, Sistema == s); d$Nombre <- factor(d$Nombre, levels = rev(d$Nombre))
+ggplot(d, aes(SCBD, Nombre)) + geom_col(fill = col_sis[s], width = 0.65) + scale_x_continuous(expand = c(0, 0), limits = c(0, 28)) + labs(x = "Species contribution (SCBD, %)", y = NULL, title = tit, tag = tg) + tema + theme(axis.text.y = element_text(face = "italic", size = 7)) }
+# Methods: Fig5_LCBD_SCBD.png
+# 1. Hellinger-transformed larval abundances of the 143 lotic and 62 lentic stations with larvae, analysed separately.
+# 2. Total beta diversity is the total variance of each transformed matrix; LCBD is each station's share of it and SCBD each species' share (as a percentage).
+# 3. Triangles mark stations whose LCBD has a permutation p <= 0.05 (999 permutations, not corrected for multiple tests).
+# 4. Dashed line and band: LOESS smooth with its 95% confidence interval.
+# 5. Bars show the ten species with the largest SCBD in each system.
+guardar(((plc("Lotico", "Lotic: unique at both ends", "A") + plc("Lentico", "Lentic: unique at low elevation", "B") + plot_layout(guides = "collect")) & theme(legend.position = "bottom")) /
+          (psc("Lotico", "Lotic: two species dominate", "C") + psc("Lentico", "Lentic: more even", "D")), "Fig5_LCBD_SCBD.png", h = 5.6)
+
+# ---------------- Figure 6: functional diversity and redundancy, both systems
+fd <- R1$fd %>% mutate(Sistema = factor(ifelse(System == "lot", "Lotico", "Lentico"), levels = names(col_sis)))
+p6a <- ggplot(fd, aes(Altitude, FD_q1, colour = Sistema, fill = Sistema)) + geom_point(size = 1, alpha = 0.4, shape = 16, position = position_jitter(width = 0, height = 0.03)) +
+  geom_smooth(method = "lm", formula = y ~ x, se = TRUE, linewidth = 0.8, alpha = 0.2) + scale_colour_manual(values = col_sis, labels = lab_sis) + scale_fill_manual(values = col_sis, labels = lab_sis) +
+  labs(x = "Elevation (m a.s.l.)", y = "Functional diversity (FD, q = 1)", title = "Declines with elevation in lotic only", tag = "A") + tema + theme(legend.position = "bottom")
+p6b <- ggplot(fd, aes(S, FD_q0, colour = Sistema)) + geom_abline(slope = 1, intercept = 0, linetype = "dotted", colour = "grey40", linewidth = 0.4) +
+  geom_point(size = 1, alpha = 0.4, shape = 16, position = position_jitter(width = 0.15, height = 0)) + scale_colour_manual(values = col_sis, guide = "none") +
+  scale_x_continuous(breaks = seq(1, 11, 2)) + scale_y_continuous(limits = c(0.8, 11), breaks = seq(1, 11, 2)) + annotate("text", x = 8.3, y = 9.6, label = "1:1 (no redundancy)", size = 2.6, colour = "grey30", angle = 37) +
+  labs(x = "Observed species richness (S)", y = "Functional richness (FD, q = 0)", title = "Added species add few new trait types", tag = "B") + tema
+# Methods: Fig6_functional.png
+# 1. The 205 stations with larvae (143 lotic, 62 lentic); abundances pooled over the positive visits of each station.
+# 2. Functional Hill numbers (FD at q = 0 and q = 1) from Gower trait distances (four traits), with the threshold set at the mean distance among the species of each system.
+# 3. Panel A: least-squares lines with 95% confidence bands; points jittered slightly on the vertical axis.
+# 4. Panel B: the dotted line is FD = S, where no two species are functionally redundant; points jittered on the horizontal axis.
+guardar(p6a + p6b + plot_layout(guides = "collect") & theme(legend.position = "bottom"), "Fig6_functional.png", h = 3.2)
+
+# ---------------- Fig. S1: completeness tracks richness; functional diversity against the null model
+dd_plot <- R1$fd %>% mutate(Sistema = factor(ifelse(System == "lot", "Lotico", "Lentico"), levels = names(col_sis)))
+ses <- bind_rows(Lotico = R1$ses_lot, Lentico = R1$ses_len, .id = "Sistema") %>% mutate(Sistema = factor(Sistema, levels = names(col_sis))) %>% filter(S >= 2)
+s1a <- ggplot(dd_plot, aes(S, Completitud_pct, colour = Sistema)) + geom_point(size = 1.1, alpha = 0.5, shape = 16, position = position_jitter(width = 0.12, height = 0)) +
+  scale_colour_manual(values = col_sis, labels = lab_sis) + scale_x_continuous(breaks = seq(1, 11, 2)) + labs(x = "Observed species richness (S)", y = "Community completeness (%)", title = "Completeness tracks richness", tag = "A") + tema
+s1b <- ggplot(ses, aes(Altitude, FD_q1, colour = Sistema, fill = Sistema)) + geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.3) + geom_point(size = 1.1, alpha = 0.5, shape = 16) +
+  geom_smooth(method = "lm", formula = y ~ x, se = TRUE, linewidth = 0.8, alpha = 0.2) + scale_colour_manual(values = col_sis, guide = "none") + scale_fill_manual(values = col_sis, guide = "none") +
+  labs(x = "Elevation (m a.s.l.)", y = "SES of functional diversity (q = 1)", title = "Deviation from the null model", tag = "B") + tema
+# Methods: FigS1_completeness_SES.png
+# 1. Panel A: the 205 stations with larvae; completeness is observed richness as a percentage of the station's species pool (observed + probabilistic dark diversity); points jittered horizontally.
+# 2. Panel B: stations with at least two species; standardized effect size of FD (q = 1) against 999 permutations of the trait table among the species of each system, which keep richness, abundances and occupancy.
+# 3. Lines are least-squares fits with 95% confidence bands; the grey line marks the null expectation (SES = 0).
+guardar((s1a + s1b + plot_layout(guides = "collect")) & theme(legend.position = "bottom"), "FigS1_completeness_SES.png", h = 3.2)
+
+# ---------------- Fig. S2: NMDS ordinations
+vv <- c("Altitude", "T_wat", "O2", "pH", "EC", "Amb_q"); vlab <- c(Altitude = "Elevation", T_wat = "Temperature", O2 = "Oxygen", pH = "pH", EC = "Conductivity", Amb_q = "Habitat quality")
+nm <- list()
+for (s in c("Lotico", "Lentico")) { i <- if (s == "Lotico") lot else len
+set.seed(123); n2 <- metaMDS(Y[i, ], distance = "bray", k = 2, try = 50, trymax = 300, autotransform = FALSE, trace = 0)
+set.seed(123); e <- envfit(n2, est[i, vv], permutations = 999, na.rm = TRUE); sc <- data.frame(scores(n2, display = "sites"), est[i, c("R_basin", "Clase")])
+f <- 0.55 * min(diff(quantile(sc$NMDS1, c(0.05, 0.95))), diff(quantile(sc$NMDS2, c(0.05, 0.95)))) / max(sqrt(rowSums(scores(e, display = "vectors")^2)))
+nm[[s]] <- list(n = n2, sc = sc, ar = data.frame(scores(e, display = "vectors") * f, v = vlab[vv], p = e$vectors$pvals)) }
+pn <- function(s, tit, tg) { d <- nm[[s]]$sc; a <- filter(nm[[s]]$ar, p <= 0.05); d$Origen <- ifelse(d$Clase == 3, "Artificial lentic (III)", ifelse(d$Clase == 2, "Natural lentic (II)", "Lotic (I)"))
+g <- ggplot(d, aes(NMDS1, NMDS2))
+g <- if (s == "Lentico") g + geom_point(aes(colour = R_basin, shape = Origen), size = 1.3, alpha = 0.8) + scale_shape_manual(values = c("Natural lentic (II)" = 16, "Artificial lentic (III)" = 17)) else g + geom_point(aes(colour = R_basin), shape = 16, size = 1.3, alpha = 0.8)
+g + geom_segment(data = a, aes(x = 0, y = 0, xend = NMDS1, yend = NMDS2), arrow = arrow(length = unit(0.12, "cm")), linewidth = 0.4, colour = "black") +
+  geom_text_repel(data = a, aes(NMDS1, NMDS2, label = v), size = 2.5, colour = "black", min.segment.length = 0.1, segment.size = 0.2, segment.colour = "grey40", box.padding = 0.35, seed = 1, max.overlaps = Inf) +
+  scale_colour_manual(values = col_cu) + labs(title = sprintf("%s (stress = %.3f)", tit, nm[[s]]$n$stress), tag = tg) + tema + theme(axis.text = element_blank(), axis.ticks = element_blank()) }
+# Methods: FigS2_NMDS.png
+# 1. Larval abundances of the 143 lotic and 62 lentic stations, pooled over positive visits; Bray-Curtis dissimilarities on untransformed counts.
+# 2. Two-dimensional non-metric multidimensional scaling for each system (best of up to 300 random starts).
+# 3. Arrows are environmental vectors fitted to the ordination, rescaled to a common length for display; only those with permutation p <= 0.05 (999 permutations) are drawn.
+guardar((pn("Lotico", "Lotic stations", "A") + guides(colour = "none")) + pn("Lentico", "Lentic stations", "B") + plot_layout(guides = "collect") &
+          theme(legend.position = "bottom", legend.box = "vertical", legend.spacing.y = unit(0, "cm")), "FigS2_NMDS.png", h = 3.6)
+
+# ---------------- Fig. S3: NMDS diagnostics
+st <- R1$stress %>% mutate(Sistema = factor(ifelse(System == "lot", "Lotico", "Lentico"), levels = names(col_sis)))
+pst <- ggplot(st, aes(k, stress, colour = Sistema)) + geom_hline(yintercept = 0.2, linetype = "dotted", colour = "grey50", linewidth = 0.3) + geom_line(linewidth = 0.6) + geom_point(size = 1.6) +
+  scale_colour_manual(values = col_sis, labels = lab_sis) + scale_y_continuous(limits = c(0, 0.25)) + labs(x = "Number of dimensions (k)", y = "Stress", title = "Stress by dimension", tag = "A") + tema
+psh <- function(s, tit, tg) { n <- nm[[s]]$n; d <- data.frame(diss = as.vector(n$diss), dist = as.vector(n$dist), dhat = as.vector(n$dhat)); d <- d[order(d$diss, d$dhat), ]
+ggplot(d, aes(diss, dist)) + geom_point(size = 0.3, alpha = 0.08, colour = col_sis[s], shape = 16) + geom_step(aes(y = dhat), colour = "black", linewidth = 0.4) +
+  labs(x = "Bray–Curtis dissimilarity", y = "Ordination distance", title = sprintf("%s: R² = %.3f", tit, 1 - n$stress^2), tag = tg) + tema }
+# Methods: FigS3_NMDS_diagnostics.png
+# 1. Panel A: final stress of the NMDS of each system computed in one to five dimensions (Bray-Curtis on untransformed counts, 100 random starts each); the dotted line marks stress = 0.2.
+# 2. Panels B and C: Shepard diagrams of the two-dimensional solutions; every pair of stations is one point and the step line is the monotone regression.
+# 3. The R² in the titles is the non-metric fit, 1 - stress².
+guardar((pst + theme(legend.position = "bottom", legend.direction = "vertical")) + psh("Lotico", "Lotic", "B") + psh("Lentico", "Lentic", "C"), "FigS3_NMDS_diagnostics.png", h = 2.9)
+cat("linear fit R2:", sapply(nm, function(x) round(cor(x$n$dhat, x$n$dist)^2, 3)), "\n")
+
+# ---------------- Fig. S4: imperfect detection (the Supplementary Material keeps the image of the first submission)
+det_plot <- tablas$Deteccion_por_especie %>% mutate(nombre = rasgos[as.character(sp), "Genero"],
+                                                    etiqueta = paste0(substr(nombre, 1, 1), ". ", c(
+                                                      Corbol = "boltonii", Calvir = "virgo", Libdep = "depressa", Boyire = "irene", Onyunc = "uncatus", Calhae = "haemorrhoidalis", Anaimp = "imperator",
+                                                      Pyrnym = "nymphula", Ortchy = "chrysostigma", Croery = "erythraea", Ortcoe = "coerulescens", Symstr = "striolatum", Ortbru = "brunneum",
+                                                      Iscgra = "graellsii", Symmer = "meridionale", Symsin = "sinaiticum", Chavir = "viridis", Symfon = "fonscolombii", Aesmix = "mixta",
+                                                      Symfus = "fusca", Calxan = "xanthostoma", Coemer = "mercuriale", Lesbar = "barbarus", Ortcan = "cancellatum", Trikir = "kirbyi")[as.character(sp)]))
+pa3 <- ggplot(det_plot, aes(p_media, reorder(etiqueta, p_media))) +
+  geom_segment(aes(x = 0, xend = p_media, yend = reorder(etiqueta, p_media)), colour = "grey75", linewidth = 0.4) + geom_point(size = 1.8, colour = "grey20") +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25), expand = c(0, 0.01)) +
+  labs(x = "Detection probability per visit", y = NULL, title = "Most species are missed on most visits", tag = "A") +
+  tema + theme(axis.text.y = element_text(face = "italic", size = 7))
+riq_l <- tablas$Riqueza_corregida_resumen %>% select(Sistema, Visitas, Observed = S_observada, `Detection-corrected` = S_corregida) %>%
+  pivot_longer(c(Observed, `Detection-corrected`), names_to = "Tipo", values_to = "S") %>% mutate(Tipo = factor(Tipo, levels = c("Observed", "Detection-corrected")))
+pb3 <- ggplot(riq_l, aes(Visitas, S, colour = Sistema, shape = Tipo, group = interaction(Sistema, Tipo), linetype = Tipo)) +
+  geom_line(linewidth = 0.6) + geom_point(size = 2, fill = "white") +
+  scale_colour_manual(values = col_sis, labels = lab_sis) + scale_shape_manual(values = c(Observed = 16, `Detection-corrected` = 21)) +
+  scale_linetype_manual(values = c(Observed = "solid", `Detection-corrected` = "dashed")) + scale_y_continuous(limits = c(0, 4.5)) +
+  labs(x = "Visits per station", y = "Mean richness (17 modelled species)", title = "Few-visit stations under-record richness", tag = "B") +
+  tema + theme(legend.position = c(0.99, 0.02), legend.justification = c(1, 0), legend.spacing.y = unit(0, "cm"))
+guardar(pa3 + pb3 + plot_layout(widths = c(1, 1.05)), "FigS4_detection.png", w = 7.2, h = 3.6)
+
+# ---------------- Fig. S5: additive partition of regional richness
+pt <- tablas$Particion_aditiva_temporal %>% mutate(Comp = factor(Componente, levels = rev(unique(Componente)), labels = rev(c("Alpha (one visit)", "Temporal beta (among visits)", "Spatial beta (among stations)", "Beta among catchments"))),
+                                                   Sis = factor(lab_sis[Sistema], levels = lab_sis))
+# Methods: FigS5_temporal_partition.png
+# 1. Positive visits of Class I-III stations (species presence per visit), lotic and lentic systems separately.
+# 2. Additive partition of regional richness into the mean richness of one visit and the species added among visits of a station, among stations of a catchment and among catchments.
+# 3. Each bar adds up to the regional richness of the system; labels give each component's share.
+guardar(ggplot(pt, aes(Sis, Porcentaje_de_gamma, fill = Comp)) + geom_col(width = 0.6, colour = "white", linewidth = 0.3) +
+          geom_text(aes(label = sprintf("%.0f%%", Porcentaje_de_gamma)), position = position_stack(vjust = 0.5), size = 2.6, colour = "black") +
+          scale_fill_manual(values = c("Alpha (one visit)" = "#BDBDBD", "Temporal beta (among visits)" = "#F0E442", "Spatial beta (among stations)" = "#56B4E9", "Beta among catchments" = "#009E73"), guide = guide_legend(reverse = TRUE)) +
+          scale_y_continuous(expand = c(0, 0), limits = c(0, 101)) + labs(x = NULL, y = "Share of regional richness (%)", title = "Where regional richness comes from") + tema + theme(legend.position = "right"), "FigS5_temporal_partition.png", w = 4.6, h = 3.0)
+
+# ---------------- Fig. S7: zeta diversity decline (exact expectation)
+zt <- tablas$Zeta_exacta %>% select(Sistema, starts_with("zeta")) %>% pivot_longer(-Sistema, names_to = "orden", values_to = "zeta") %>% mutate(orden = as.integer(sub("zeta", "", orden)), Sistema = factor(Sistema, levels = names(col_sis)))
+# Methods: FigS7_zeta.png
+# 1. Presence-absence of species at the 143 lotic and 62 lentic stations with larvae.
+# 2. Zeta diversity of orders 1 to 6: the expected number of species shared by k stations, computed exactly from the species' occupancy frequencies (no Monte Carlo sampling).
+# 3. Vertical axis on a logarithmic scale.
+guardar(ggplot(zt, aes(orden, zeta, colour = Sistema)) + geom_line(linewidth = 0.6) + geom_point(size = 1.8) + scale_colour_manual(values = col_sis, labels = lab_sis) +
+          scale_y_log10(breaks = c(0.03, 0.1, 0.3, 1, 3), labels = c("0.03", "0.1", "0.3", "1", "3")) + scale_x_continuous(breaks = 1:6) +
+          labs(x = "Zeta order (number of stations)", y = "Mean number of shared species", title = "Shared species decline faster among lentic stations") + tema + theme(legend.position = "bottom"), "FigS7_zeta.png", w = 4.2, h = 3.3)
+
+# ---------------- Fig. S9: lotic functional diversity against elevation, catchment by catchment
+fl <- R1$fd %>% filter(System == "lot")
+# Methods: FigS9_FD_by_catchment.png
+# 1. The 143 lotic stations with larvae, split by hydrological catchment (ordered from east to west).
+# 2. Functional Hill number FD (q = 1) from Gower trait distances, threshold at the mean distance among lotic species.
+# 3. Lines are least-squares fits with 95% confidence bands, fitted within each catchment.
+guardar(ggplot(fl, aes(Altitude, FD_q1)) + geom_point(size = 0.9, alpha = 0.45, shape = 16, colour = col_sis["Lotico"]) + geom_smooth(method = "lm", formula = y ~ x, se = TRUE, colour = "black", fill = "grey70", linewidth = 0.6) +
+          facet_wrap(~R_basin, nrow = 1) + scale_x_continuous(breaks = c(500, 1500)) + labs(x = "Elevation (m a.s.l.)", y = "Functional diversity (FD, q = 1)") + tema, "FigS9_FD_by_catchment.png", h = 2.3)
+sl <- sapply(split(fl, fl$R_basin), function(d) { m <- summary(lm(FD_q1 ~ Altitude, d))$coefficients; c(slope_per_km = 1000 * m[2, 1], p = m[2, 4], n = nrow(d)) }); print(round(sl, 4))
+
+# ---------------- Figs S10 and S11: proximity graphs (structural connectivity)
+grafo <- function(d, grupo) {
+  m <- dist_topo(d, 10); umbral <- max(vegan::spantree(as.dist(m))$dist)
+  a <- m; a[a > umbral] <- 0; diag(a) <- 0
+  g <- graph_from_adjacency_matrix(a, mode = "undirected", weighted = TRUE)
+  el <- as.data.frame(as_edgelist(g)); names(el) <- c("a", "b")
+  ix <- match(el$a, d$S_station); jx <- match(el$b, d$S_station)
+  ed <- data.frame(x = d$UTM_X[ix] / 1000, y = d$UTM_Y[ix] / 1000, xend = d$UTM_X[jx] / 1000, yend = d$UTM_Y[jx] / 1000, tipo = ifelse(grupo[ix] != grupo[jx], "between", "within"))
+  nd <- data.frame(x = d$UTM_X / 1000, y = d$UTM_Y / 1000, grupo = grupo, cuenca = factor(d$R_basin, levels = c("Andarax", "Adra", "Guadalfeo", "Genil", "Fardes")), bet = betweenness(g, normalized = TRUE))
+  list(ed = ed, nd = nd, umbral = umbral, n_links = gsize(g))
+}
+dibuja_grafo <- function(G, cols, lab_between, lab_within, titulo, brk) {
+  ggplot() +
+    geom_segment(data = subset(G$ed, tipo == "within"), aes(x, y, xend = xend, yend = yend, colour = "w"), linewidth = 0.2, alpha = 0.6) +
+    geom_segment(data = subset(G$ed, tipo == "between"), aes(x, y, xend = xend, yend = yend, colour = "b"), linewidth = 0.25, alpha = 0.55) +
+    scale_colour_manual(NULL, values = c(b = "#009E73", w = "grey65"), labels = c(b = lab_between, w = lab_within), guide = guide_legend(order = 2, nrow = 1, override.aes = list(linewidth = 0.9, alpha = 1))) +
+    geom_point(data = G$nd[order(-G$nd$bet), ], aes(x, y, fill = grupo, shape = cuenca, size = bet), colour = "grey15", stroke = 0.25, alpha = 0.9) +
+    scale_fill_manual(NULL, values = cols, breaks = names(cols), guide = guide_legend(order = 1, nrow = 1, override.aes = list(shape = 21, size = 3))) +
+    scale_shape_manual("Catchment:", values = c(Andarax = 21, Adra = 22, Guadalfeo = 23, Genil = 24, Fardes = 25), guide = guide_legend(order = 3, nrow = 1, override.aes = list(size = 2.5, fill = "grey60"))) +
+    scale_size_continuous("Betweenness centrality:", range = c(0.9, 5.5), breaks = brk, guide = guide_legend(order = 4, nrow = 1, override.aes = list(shape = 21, fill = "grey60"))) +
+    coord_equal() + labs(x = "UTM easting (km)", y = "UTM northing (km)", title = titulo) +
+    theme_classic(base_size = 9) +
+    theme(plot.title = element_text(size = 9, hjust = 0), legend.title = element_text(size = 8), legend.text = element_text(size = 8), axis.text = element_text(size = 7, colour = "black"),
+          legend.position = "bottom", legend.box = "vertical", legend.box.just = "left", legend.spacing.y = unit(0, "cm"), legend.margin = margin(0, 0, 0, 0), legend.key.height = unit(0.34, "cm"))
+}
+# Methods: FigS10_proximity_lentic.png, FigS11_proximity_all.png
+# 1. Stations with larvae (205; 143 lotic, 26 natural lentic, 36 artificial lentic), with larval records pooled over 2012-2014.
+# 2. Distance between two stations: three-dimensional Euclidean distance on UTM coordinates with the elevation difference multiplied by 10, in km.
+# 3. Two stations are linked when their distance is at most the longest edge of the minimum spanning tree (the smallest threshold giving one connected graph).
+# 4. Node size is the normalized betweenness centrality of the station in the distance-weighted graph (igraph).
+# 5. Links are coloured by whether they join stations of different classes (green) or of the same class (grey).
+le_g <- est[est$Sistema != "Lotico", ]
+G1 <- grafo(le_g, ifelse(le_g$Clase == 2, "Natural lentic (Class II)", "Artificial lentic (Class III)"))
+guardar(dibuja_grafo(G1, c(`Natural lentic (Class II)` = "#8C3B00", `Artificial lentic (Class III)` = "#F0A070"), "Link between a natural and an artificial water body", "Link within a class",
+                     "Proximity graph of the lentic stations (links below 15.5 km)", c(0, 0.1, 0.2, 0.4)), "FigS10_proximity_lentic.png", w = 6.5, h = 4.3)
+G2 <- grafo(est, ifelse(est$Sistema == "Lotico", "Lotic (Class I)", "Lentic (Classes II + III)"))
+guardar(dibuja_grafo(G2, c(`Lotic (Class I)` = "#0072B2", `Lentic (Classes II + III)` = "#D55E00"), "Link between a lotic and a lentic station", "Link within a system",
+                     "Proximity graph of all stations (links below 10.5 km)", c(0, 0.05, 0.1, 0.15)), "FigS11_proximity_all.png", w = 6.5, h = 4.3)
+for (G in list(G1, G2)) cat(sprintf("grafo: umbral %.2f km | enlaces %d | entre clases %d | dentro %d\n", G$umbral, G$n_links, sum(G$ed$tipo == "between"), sum(G$ed$tipo == "within")))
+
+# PART 17 ----
+# ==============================================================================
+# 17. EXPORTACIÓN DE TABLAS --------------------------------------------------------
+# ==============================================================================
+message("[17] Exportando tablas...")
+hojas <- lapply(tablas, function(x) { x <- as.data.frame(x); rownames(x) <- NULL; x })
+scbd <- merge(data.frame(Code = names(R1$scbd_lot), SCBD_lotic_pct = as.numeric(R1$scbd_lot)), data.frame(Code = names(R1$scbd_len), SCBD_lentic_pct = as.numeric(R1$scbd_len)), by = "Code", all = TRUE)
+extra <- list(R1_Tabla1_combinada = R1$T1, R1_Tabla2_combinada = R1$T2, R1_SES_diversidad_funcional = R1$ses, R1_Cuarta_esquina_Modelo6 = R1$fc, R1_Lineal_vs_cuadratico = R1$quad,
+              R1_iNEXT_asintotico = R1$inext, R1_NMDS_estres = R1$stress, R1_Especies_por_sistema = R1$especies, R1_Coincidencia_en_visita = as.data.frame(R1$co),
+              R1_FRic_FEve_FDis = R1$multidim, R1_DarkDiv_FD_por_estacion = R1$fd, R1_LCBD_lotico = R1$bd_lot, R1_LCBD_lentico = R1$bd_len, R1_SCBD = scbd)
+todas <- c(hojas, lapply(extra, function(x) { x <- as.data.frame(x); rownames(x) <- NULL; x }))
+names(todas) <- make.unique(substr(names(todas), 1, 31))
+writexl::write_xlsx(todas, file.path(dir_out, "Resultados_revision_R1.xlsx"))
+dir_csv <- file.path(dir_out, "csv"); if (!dir.exists(dir_csv)) dir.create(dir_csv)
+for (n in names(todas)) write.csv(todas[[n]], file.path(dir_csv, paste0(n, ".csv")), row.names = FALSE)
+message("Terminado: ", length(todas), " tablas en ", file.path(dir_out, "Resultados_revision_R1.xlsx"), " y en ", dir_csv)
